@@ -9,9 +9,7 @@ export struct EntryData {
     name: string,
     path: string,
     is-dir: bool,
-    size: float,        // 文件字节；目录恒 0
-    dir-size: float,    // 目录统计大小；-1 = 未完成
-    size-str: string,   // 显示用大小串（Rust 预格式化）
+    size-str: string,   // 显示用大小串（Rust 预格式化；真实字节数不进 UI，见 AppState.bytes）
     mtime: string,
     mtime-sort: int,
     ext: string,

@@ -80,6 +80,9 @@ struct AppState {
     cfg: config::Config,
     /// 目录大小缓存（统计线程写，UI 线程读）
     sizes: Arc<Mutex<HashMap<String, i64>>>,
+    /// 文件真实字节数（path → 字节）。Slint 侧只有 size-str 显示串，
+    /// 合计/排序一律用本表，不经 f32 中转（f32 尾数 24 位，>16 MB 即失真）
+    bytes: HashMap<String, u64>,
 }
 
 impl AppState {
@@ -303,6 +306,7 @@ fn push_hits_to_ui(weak: slint::Weak<AppWindow>, hits: Vec<instant::Hit>, sgen: 
                 return;
             }
         }
+        let mut bytes: HashMap<String, u64> = HashMap::new();
         let rows: Vec<EntryData> = hits
             .into_iter()
             .map(|h| {
@@ -316,17 +320,16 @@ fn push_hits_to_ui(weak: slint::Weak<AppWindow>, hits: Vec<instant::Hit>, sgen: 
                 } else {
                     fs::category_for_ext(&ext)
                 };
-                let (size_str, dir_size) = if h.dir {
-                    ("--".to_string(), -1.0)
+                let size_str = if h.dir {
+                    "--".to_string()
                 } else {
-                    (fs::format_size(h.size), 0.0)
+                    bytes.insert(h.path.clone(), h.size);
+                    fs::format_size(h.size)
                 };
                 EntryData {
                     name: h.name.into(),
                     path: h.path.into(),
                     is_dir: h.dir,
-                    size: h.size as f32,
-                    dir_size,
                     size_str: size_str.into(),
                     mtime: if h.mtime > 0 {
                         fs::format_mtime(h.mtime).into()
@@ -345,9 +348,12 @@ fn push_hits_to_ui(weak: slint::Weak<AppWindow>, hits: Vec<instant::Hit>, sgen: 
         // 搜索视图自己的计数（status-count 被目录视图复用，不刷新会让全选框状态失真）
         l.set_status_count(rows.len() as i32);
         l.set_status_selected(0);
-        let s = st.borrow();
-        for r in rows {
-            s.search_model.push(r);
+        {
+            let mut s = st.borrow_mut();
+            s.bytes = bytes; // 搜索视图的字节数同样入表，供合计/排序
+            for r in rows {
+                s.search_model.push(r);
+            }
         }
     })
     .ok();
@@ -561,6 +567,7 @@ fn main() {
         search_gen: 0,
         cfg,
         sizes: Arc::new(Mutex::new(HashMap::new())),
+        bytes: HashMap::new(),
     }));
     ST.with(|c| *c.borrow_mut() = Some(Rc::clone(&st)));
 
@@ -607,22 +614,20 @@ fn main() {
 
     // ---------- 构建辅助 ----------
 
-    fn make_entry(r: fs::RawEntry, dir_size: f32) -> EntryData {
+    fn make_entry(r: fs::RawEntry, dir_size: i64) -> EntryData {
         let size_str = if r.is_dir {
-            if dir_size < 0.0 {
+            if dir_size < 0 {
                 SharedString::from("--")
             } else {
                 SharedString::from(fs::format_size(dir_size as u64))
             }
         } else {
-            SharedString::from(fs::format_size(r.size as u64))
+            SharedString::from(fs::format_size(r.size.max(0) as u64))
         };
         EntryData {
             name: r.name.into(),
             path: r.path.into(),
             is_dir: r.is_dir,
-            size: r.size as f32,
-            dir_size,
             size_str,
             mtime: fs::format_mtime(r.mtime).into(),
             mtime_sort: r.mtime as i32,
@@ -630,29 +635,6 @@ fn main() {
             category: r.category,
             hidden: r.hidden,
             selected: false,
-        }
-    }
-
-    fn status_size_str(entries: &[EntryData]) -> SharedString {
-        let mut total = 0u64;
-        let mut any = false;
-        for e in entries {
-            if !e.selected {
-                continue;
-            }
-            any = true;
-            if e.is_dir {
-                if e.dir_size >= 0.0 {
-                    total += e.dir_size as u64;
-                }
-            } else {
-                total += e.size as u64;
-            }
-        }
-        if any {
-            SharedString::from(format!("· 合计 {}", fs::format_size(total)))
-        } else {
-            SharedString::new()
         }
     }
 
@@ -817,8 +799,9 @@ fn main() {
     fn apply_size_cache(entries: &mut [EntryData], cache: &Mutex<HashMap<String, i64>>) {
         let map = cache.lock().unwrap();
         for e in entries.iter_mut().filter(|e| e.is_dir) {
-            if let Some(&v) = map.get(e.path.to_string().as_str()) {
-                e.dir_size = v as f32;
+            if let Some(&v) = map.get(e.path.to_string().as_str())
+                && v >= 0
+            {
                 e.size_str = SharedString::from(fs::format_size(v as u64));
             }
         }
@@ -851,7 +834,6 @@ fn main() {
                 for i in 0..n {
                     if let Some(e) = model.row_data(i).filter(|e| e.path == path_model) {
                         let mut ne = e.clone();
-                        ne.dir_size = size as f32;
                         ne.size_str = SharedString::from(fs::format_size(size as u64));
                         model.set_row_data(i, ne);
                         break;
@@ -926,14 +908,22 @@ fn main() {
                 };
                 let mut raw = raw;
                 fs::sort_entries(&mut raw, sort_by, sort_asc);
-                let mut entries: Vec<EntryData> =
-                    raw.into_iter().map(|r| make_entry(r, -1.0)).collect();
+                // 文件真实字节数入表（供合计/排序），不依赖 f32
+                let mut entries: Vec<EntryData> = Vec::with_capacity(raw.len());
+                let mut bytes: HashMap<String, u64> = HashMap::with_capacity(raw.len());
+                for r in raw {
+                    if !r.is_dir {
+                        bytes.insert(r.path.clone(), r.size.max(0) as u64);
+                    }
+                    entries.push(make_entry(r, -1));
+                }
                 if !path_remote {
                     apply_size_cache(&mut entries, &st.borrow().sizes);
                 }
                 let n = entries.len();
                 {
                     let mut s = st.borrow_mut();
+                    s.bytes = bytes;
                     s.entries = entries;
                     s.entries_model.set_vec(s.entries.clone());
                 }
@@ -1223,11 +1213,18 @@ fn main() {
         }
         let path = e.path.to_string();
         let is_dir = e.is_dir;
-        let size = e.size as i64;
         let category = e.category;
         let name = e.name.to_string();
         let weak = app.as_weak();
         std::thread::spawn(move || {
+            // 真实字节数在后台线程 stat，不依赖 UI 侧字段
+            let size = if is_dir {
+                0i64
+            } else {
+                std::fs::metadata(&path)
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(0)
+            };
             let d = preview::load(&path, is_dir, size, 0, category);
             let meta = format!(
                 "名称：{name}\n类型：{}\n大小：{}\n路径：{path}",
@@ -1495,7 +1492,16 @@ fn main() {
                 (col, l.get_sort_asc())
             };
             s.cfg.sort_by = col;
-            sort_display(&mut s.entries, by, asc);
+            {
+                // 拆分借：entries 需可变，sizes/bytes 只读
+                let AppState {
+                    entries,
+                    sizes,
+                    bytes,
+                    ..
+                } = &mut *s;
+                sort_display(entries, by, asc, sizes, bytes);
+            }
             s.entries_model.set_vec(s.entries.clone());
             drop(s);
             l.set_sort_by(col);
@@ -1512,7 +1518,15 @@ fn main() {
             let stl = st_global();
             let mut s = stl.borrow_mut();
             s.cfg.sort_asc = asc;
-            sort_display(&mut s.entries, by, asc);
+            {
+                let AppState {
+                    entries,
+                    sizes,
+                    bytes,
+                    ..
+                } = &mut *s;
+                sort_display(entries, by, asc, sizes, bytes);
+            }
             s.entries_model.set_vec(s.entries.clone());
             drop(s);
             app.global::<Logic>().set_sort_asc(asc);
@@ -1625,7 +1639,7 @@ fn main() {
                 let s = stl.borrow();
                 let sel = s.entries.iter().filter(|x| x.selected).count();
                 l.set_status_selected(sel as i32);
-                l.set_status_size(status_size_str(&s.entries));
+                l.set_status_size(status_size_str(&s.entries, &s.sizes, &s.bytes));
             }
             if let Some(e2) = clicked_entry {
                 update_preview(&app, &e2);
@@ -1691,7 +1705,7 @@ fn main() {
                 let s = stl.borrow();
                 let sel = s.entries.iter().filter(|x| x.selected).count();
                 l.set_status_selected(sel as i32);
-                l.set_status_size(status_size_str(&s.entries));
+                l.set_status_size(status_size_str(&s.entries, &s.sizes, &s.bytes));
             }
             update_preview(&app, &e);
         });
@@ -1744,7 +1758,7 @@ fn main() {
                     }
                     let sel = s.entries.iter().filter(|x| x.selected).count();
                     l.set_status_selected(sel as i32);
-                    l.set_status_size(status_size_str(&s.entries));
+                    l.set_status_size(status_size_str(&s.entries, &s.sizes, &s.bytes));
                 }
             }
         });
@@ -2050,8 +2064,6 @@ fn main() {
                                             name: name.into(),
                                             path: path.into(),
                                             is_dir,
-                                            size: 0.0,
-                                            dir_size: 0.0,
                                             size_str: String::new().into(),
                                             mtime: String::new().into(),
                                             mtime_sort: 0,
@@ -3115,37 +3127,195 @@ fn main() {
 }
 
 /// UI 侧排序（EntryData 版，规则与 fs::sort_entries 一致）
-fn sort_display(entries: &mut [EntryData], sort_by: i32, asc: bool) {
+/// 选中项合计的字节数（全部用 u64/i64 真值）
+fn selected_size_total(
+    entries: &[EntryData],
+    sizes: &Mutex<HashMap<String, i64>>,
+    bytes: &HashMap<String, u64>,
+) -> u64 {
+    let mut total = 0u64;
+    let map = sizes.lock().unwrap();
+    for e in entries {
+        if !e.selected {
+            continue;
+        }
+        let key = e.path.to_string();
+        if e.is_dir {
+            if let Some(&v) = map.get(key.as_str())
+                && v >= 0
+            {
+                total = total.saturating_add(v as u64);
+            }
+        } else {
+            total = total.saturating_add(bytes.get(key.as_str()).copied().unwrap_or(0));
+        }
+    }
+    total
+}
+
+/// 选中项合计（显示串）
+fn status_size_str(
+    entries: &[EntryData],
+    sizes: &Mutex<HashMap<String, i64>>,
+    bytes: &HashMap<String, u64>,
+) -> SharedString {
+    if !entries.iter().any(|e| e.selected) {
+        return SharedString::new();
+    }
+    let total = selected_size_total(entries, sizes, bytes);
+    SharedString::from(format!("· 合计 {}", fs::format_size(total)))
+}
+
+/// 排序：大小列用真实字节数（files 取 bytes 表、目录取 sizes 表），不经 f32
+fn sort_display(
+    entries: &mut [EntryData],
+    sort_by: i32,
+    asc: bool,
+    sizes: &Mutex<HashMap<String, i64>>,
+    bytes: &HashMap<String, u64>,
+) {
     let dir_rank = |e: &EntryData| if e.is_dir { 0 } else { 1 };
+    // 预算每个条目的字节键，避免比较器里反复取字符串/加锁
+    let key_of = |e: &EntryData| -> u64 {
+        let p = e.path.to_string();
+        if e.is_dir {
+            sizes
+                .lock()
+                .ok()
+                .and_then(|m| m.get(p.as_str()).copied())
+                .filter(|v| *v >= 0)
+                .map(|v| v as u64)
+                .unwrap_or(0)
+        } else {
+            bytes.get(p.as_str()).copied().unwrap_or(0)
+        }
+    };
+    let keys: Vec<u64> = entries.iter().map(key_of).collect();
+    let mut idx: Vec<usize> = (0..entries.len()).collect();
     match sort_by {
-        1 => entries.sort_by(|a, b| {
-            dir_rank(a)
-                .cmp(&dir_rank(b))
-                .then_with(|| a.size.total_cmp(&b.size))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        1 => idx.sort_by(|&a, &b| {
+            dir_rank(&entries[a])
+                .cmp(&dir_rank(&entries[b]))
+                .then_with(|| keys[a].cmp(&keys[b]))
+                .then_with(|| {
+                    entries[a]
+                        .name
+                        .to_lowercase()
+                        .cmp(&entries[b].name.to_lowercase())
+                })
         }),
-        2 => entries.sort_by(|a, b| {
-            dir_rank(a)
-                .cmp(&dir_rank(b))
-                .then_with(|| a.category.cmp(&b.category))
-                .then_with(|| a.ext.cmp(&b.ext))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        2 => idx.sort_by(|&a, &b| {
+            dir_rank(&entries[a])
+                .cmp(&dir_rank(&entries[b]))
+                .then_with(|| entries[a].category.cmp(&entries[b].category))
+                .then_with(|| entries[a].ext.cmp(&entries[b].ext))
+                .then_with(|| {
+                    entries[a]
+                        .name
+                        .to_lowercase()
+                        .cmp(&entries[b].name.to_lowercase())
+                })
         }),
-        3 => entries.sort_by(|a, b| {
-            dir_rank(a)
-                .cmp(&dir_rank(b))
-                .then_with(|| b.mtime_sort.cmp(&a.mtime_sort))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        3 => idx.sort_by(|&a, &b| {
+            dir_rank(&entries[a])
+                .cmp(&dir_rank(&entries[b]))
+                .then_with(|| entries[b].mtime_sort.cmp(&entries[a].mtime_sort))
+                .then_with(|| {
+                    entries[a]
+                        .name
+                        .to_lowercase()
+                        .cmp(&entries[b].name.to_lowercase())
+                })
         }),
-        _ => entries.sort_by(|a, b| {
-            dir_rank(a)
-                .cmp(&dir_rank(b))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        _ => idx.sort_by(|&a, &b| {
+            dir_rank(&entries[a])
+                .cmp(&dir_rank(&entries[b]))
+                .then_with(|| {
+                    entries[a]
+                        .name
+                        .to_lowercase()
+                        .cmp(&entries[b].name.to_lowercase())
+                })
         }),
     }
+    let sorted: Vec<EntryData> = idx.iter().map(|&i| entries[i].clone()).collect();
+    entries.clone_from_slice(&sorted);
     if !asc {
         entries.reverse();
         entries.sort_by_key(dir_rank);
+    }
+}
+
+#[cfg(test)]
+mod size_and_sort_tests {
+    use super::*;
+
+    fn entry(name: &str, is_dir: bool) -> EntryData {
+        EntryData {
+            name: name.into(),
+            path: format!("C:\\t\\{name}").into(),
+            is_dir,
+            size_str: SharedString::new(),
+            mtime: SharedString::new(),
+            mtime_sort: 0,
+            ext: SharedString::new(),
+            category: 0,
+            hidden: false,
+            selected: true,
+        }
+    }
+
+    /// 回归：合计不得经 f32 中转。f32 尾数 24 位，16777216 以上整数即失真：
+    /// 4.5 GB 用 f32 存是 4499999744（差 256 字节），多选累计误差更大。
+    #[test]
+    fn test_status_size_no_f32_loss() {
+        let sizes = Mutex::new(HashMap::new());
+        let mut bytes = HashMap::new();
+        let mut entries = Vec::new();
+        for (i, sz) in [4_500_000_000u64, 1_000_000_000u64].iter().enumerate() {
+            let e = entry(&format!("big{i}.bin"), false);
+            bytes.insert(e.path.to_string(), *sz);
+            entries.push(e);
+        }
+        // 字节级校验：f32 路径会得到 5499999744
+        assert_eq!(selected_size_total(&entries, &sizes, &bytes), 5_500_000_000);
+        assert_ne!(5_500_000_000f32 as u64, 5_500_000_000, "前提：f32 确实失真");
+        let s = status_size_str(&entries, &sizes, &bytes);
+        assert!(s.contains(&fs::format_size(5_500_000_000)), "合计串错：{s}");
+    }
+
+    /// 回归：按大小排序用 u64 真值。34 MB 与 34 MB+1 在 f32 下相等，
+    /// 旧实现（f32 比较）分不出先后。
+    #[test]
+    fn test_sort_by_size_not_f32() {
+        let sizes = Mutex::new(HashMap::new());
+        let mut bytes = HashMap::new();
+        let (small, big) = (34_000_000u64, 34_000_001u64);
+        assert_eq!(small as f32, big as f32, "前提：f32 下两值相同");
+        let e_big = entry("big.bin", false);
+        let e_small = entry("small.bin", false);
+        bytes.insert(e_big.path.to_string(), big);
+        bytes.insert(e_small.path.to_string(), small);
+        let mut entries = vec![e_big.clone(), e_small.clone()];
+        sort_display(&mut entries, 1, true, &sizes, &bytes);
+        assert_eq!(entries[0].name.to_string(), "small.bin", "大小升序错");
+        sort_display(&mut entries, 1, false, &sizes, &bytes);
+        assert_eq!(entries[0].name.to_string(), "big.bin", "大小降序错");
+    }
+
+    /// 目录排在文件前恒成立（升/降序都不破）
+    #[test]
+    fn test_dirs_first_both_orders() {
+        let sizes = Mutex::new(HashMap::new());
+        let mut bytes = HashMap::new();
+        let d = entry("zdir", true);
+        let f = entry("afile", false);
+        bytes.insert(f.path.to_string(), 10);
+        for asc in [true, false] {
+            let mut entries = vec![f.clone(), d.clone()];
+            sort_display(&mut entries, 1, asc, &sizes, &bytes);
+            assert!(entries[0].is_dir, "asc={asc} 时目录未排前");
+        }
     }
 }
 
