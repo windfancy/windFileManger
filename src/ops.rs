@@ -224,6 +224,21 @@ pub fn write_file_clipboard(paths: &[PathBuf], cut: bool) -> Result<(), String> 
     ok
 }
 
+/// 清空系统剪贴板（剪切粘贴完成后用：源已不存在，留着 DROPEFFECT_MOVE
+/// 会让下一次 Ctrl+V 对着一批已消失的文件报错）
+pub fn clear_clipboard() -> Result<(), String> {
+    if unsafe { OpenClipboard(0 as HWND) } == 0 {
+        return Err("剪贴板打开失败".to_string());
+    }
+    let ok = unsafe { EmptyClipboard() } != 0;
+    unsafe { CloseClipboard() };
+    if ok {
+        Ok(())
+    } else {
+        Err("清空剪贴板失败".to_string())
+    }
+}
+
 /// 把纯文本写入系统剪贴板（CF_UNICODETEXT）。供「计算哈希」复制结果。
 pub fn write_text_clipboard(text: &str) -> Result<(), String> {
     if unsafe { OpenClipboard(0 as HWND) } == 0 {

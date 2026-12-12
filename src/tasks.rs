@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 /// 每 N 毫秒向上层刷一次增量结果
 const FLUSH_INTERVAL_MS: u128 = 250;
 
-/// 搜索结果批：(显示名, 全路径)
-pub type SearchBatch = Vec<(String, String)>;
+/// 搜索结果批：(显示名, 全路径, 是否目录)
+/// 带上 is_dir 后，上层就不用再在 UI 线程逐个 stat（旧实现每命中一条做一次
+/// `Path::is_dir()`，5000 条就是 5000 次系统调用在事件循环里）。
+pub type SearchBatch = Vec<(String, String, bool)>;
 
 // ---- 目录统计 ----
 
@@ -122,14 +124,14 @@ pub const MAX_SEARCH_RESULTS: usize = 5000;
 /// `on_batch(names_with_paths)` 与 `on_done(cancelled)` 在 UI 线程回调。
 pub fn start_search<F, D>(root: &str, pattern: String, on_batch: F, on_done: D) -> SearchHandle
 where
-    F: Fn(Vec<(String, String)>) + Send + 'static, // (显示名, 全路径)
+    F: Fn(SearchBatch) + Send + 'static,
     D: Fn(bool) + Send + 'static,
 {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_local = Arc::clone(&cancel);
     let root = root.to_string();
     std::thread::spawn(move || {
-        let mut found: Vec<(String, String)> = Vec::new();
+        let mut found: SearchBatch = Vec::new();
         let mut last_flush = Instant::now();
         let pat = pattern.to_lowercase();
         walk(
@@ -189,7 +191,7 @@ fn walk(
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
             if name.to_lowercase().contains(pat) {
-                found.push((name.clone(), path.to_string_lossy().into_owned()));
+                found.push((name.clone(), path.to_string_lossy().into_owned(), true));
                 if last_flush.elapsed() >= Duration::from_millis(FLUSH_INTERVAL_MS as u64) {
                     flush(found);
                     *last_flush = Instant::now();
@@ -197,7 +199,7 @@ fn walk(
             }
             subdirs.push((name, path.to_string_lossy().into_owned()));
         } else if name.to_lowercase().contains(pat) {
-            found.push((name, path.to_string_lossy().into_owned()));
+            found.push((name, path.to_string_lossy().into_owned(), false));
             if last_flush.elapsed() >= Duration::from_millis(FLUSH_INTERVAL_MS as u64) {
                 flush(found);
                 *last_flush = Instant::now();

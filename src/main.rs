@@ -1197,6 +1197,11 @@ fn main() {
             }
             let _ = weak.upgrade_in_event_loop(move |w| {
                 w.global::<Logic>().set_busy(false);
+                if cut && failed == 0 {
+                    // 剪切已完成：源已移走，清掉剪贴板，否则下一次 Ctrl+V 会
+                    // 对着一批不存在的路径报错
+                    let _ = ops::clear_clipboard();
+                }
                 if !errs.is_empty() {
                     // 明细取前 5 条，避免错误弹窗被大列表撑爆
                     let detail = errs.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
@@ -1513,7 +1518,8 @@ fn main() {
                 let mut s = stl.borrow_mut();
                 stash_tab_search(&mut s, &l);
             }
-            let home = st_global().borrow().tabs[0].current().clone();
+            // 新标签沿用当前标签目录（旧实现固定用 tabs[0]）
+            let home = st_global().borrow().active_tab().current().clone();
             let stl = st_global();
             let mut s = stl.borrow_mut();
             let nid = s.next_tab_id;
@@ -2180,8 +2186,8 @@ fn main() {
                                 }
                                 let rows: Vec<EntryData> = batch
                                     .into_iter()
-                                    .map(|(name, path)| {
-                                        let is_dir = std::path::Path::new(&path).is_dir();
+                                    .map(|(name, path, is_dir)| {
+                                        // is_dir 来自遍历时的 file_type()，无需再 stat
                                         let ext = if is_dir {
                                             String::new()
                                         } else {
