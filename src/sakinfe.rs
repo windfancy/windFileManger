@@ -185,14 +185,98 @@ pub fn is_rar(p: &Path) -> bool {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()) == Some("rar".into())
 }
 
+// ---- 解压体积限额（Zip Bomb 防护）----
+
+/// 解压限额：声明值超过即拒，实际写出超过也拒（防头部尺寸造假）
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractLimits {
+    /// 全部条目声明解压后总字节上限
+    pub total: u64,
+    /// 单条目声明解压后字节上限
+    pub entry: u64,
+    /// 归档文件本身上限（当前实现需整包读入内存）
+    pub archive: u64,
+}
+
+pub const DEFAULT_EXTRACT_LIMITS: ExtractLimits = ExtractLimits {
+    total: 4 * 1024 * 1024 * 1024,
+    entry: 2 * 1024 * 1024 * 1024,
+    archive: 2 * 1024 * 1024 * 1024,
+};
+
+/// 压缩比告警阈值：超过只记日志提示可疑，不阻断（大文本日志 100~1000:1 正常）
+pub const SUSPICIOUS_RATIO: u64 = 1000;
+
+/// 解压前的限额校验：返回声明的解压总字节数
+pub fn check_entry_limits(
+    entries: &[Entry],
+    archive_len: u64,
+    limits: ExtractLimits,
+) -> Result<u64, String> {
+    if archive_len > limits.archive {
+        return Err(format!(
+            "归档文件 {} 超过 {} 上限（当前实现需整包读入内存）",
+            crate::fs::format_size(archive_len),
+            crate::fs::format_size(limits.archive)
+        ));
+    }
+    let mut total = 0u64;
+    for e in entries.iter().filter(|e| !e.is_dir) {
+        if e.size > limits.entry {
+            return Err(format!(
+                "条目「{}」声明解压后 {}，超过单条目上限 {}（疑似压缩炸弹）",
+                e.name,
+                crate::fs::format_size(e.size),
+                crate::fs::format_size(limits.entry)
+            ));
+        }
+        total = total.saturating_add(e.size);
+    }
+    if total > limits.total {
+        return Err(format!(
+            "声明解压总量 {}，超过上限 {}（疑似压缩炸弹）",
+            crate::fs::format_size(total),
+            crate::fs::format_size(limits.total)
+        ));
+    }
+    if archive_len > 0 && total / archive_len.max(1) > SUSPICIOUS_RATIO {
+        crate::flog!(
+            "[解压] 压缩比异常：声明 {} / 包 {}（>{}:1），继续执行",
+            crate::fs::format_size(total),
+            crate::fs::format_size(archive_len),
+            SUSPICIOUS_RATIO
+        );
+    }
+    Ok(total)
+}
+
 /// 解压归档到 dest_dir（Zip Slip 防护走 windSAkinfe 的 safe_join）。
 /// 返回解出的文件条目数。带密码归档会报错上抛。
 /// （仅测试直用；生产走 extract_smart）
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_any(archive_path: &Path, dest_dir: &Path) -> std::io::Result<usize> {
+    extract_with_limits(archive_path, dest_dir, DEFAULT_EXTRACT_LIMITS)
+}
+
+/// 带限额的解压到指定目录（测试可注入小限额）
+pub fn extract_with_limits(
+    archive_path: &Path,
+    dest_dir: &Path,
+    limits: ExtractLimits,
+) -> std::io::Result<usize> {
+    let len = fs::metadata(archive_path)?.len();
+    if len > limits.archive {
+        return Err(std::io::Error::other(format!(
+            "归档文件 {} 过大（上限 {}）",
+            crate::fs::format_size(len),
+            crate::fs::format_size(limits.archive)
+        )));
+    }
     let data = fs::read(archive_path)?;
     let arch = AnyArchive::open(archive_path, data)?;
-    extract_opened(&arch, &arch.entries(), dest_dir)
+    let entries = arch.entries();
+    check_entry_limits(&entries, len, limits).map_err(std::io::Error::other)?;
+    extract_opened(&arch, &entries, dest_dir, limits)
 }
 
 /// 已存在文件处理：返回 Err 提示。
@@ -216,9 +300,27 @@ fn check_no_conflict(entries: &[Entry], dest_dir: &Path) -> std::io::Result<()> 
 ///
 /// 返回 (实际解压目标目录, 文件条目数)。
 pub fn extract_smart(archive_path: &Path, dest_parent: &Path) -> std::io::Result<(PathBuf, usize)> {
+    extract_smart_with_limits(archive_path, dest_parent, DEFAULT_EXTRACT_LIMITS)
+}
+
+/// 带限额的智能解压（限额在读取之前就生效，避免整包进内存）
+pub fn extract_smart_with_limits(
+    archive_path: &Path,
+    dest_parent: &Path,
+    limits: ExtractLimits,
+) -> std::io::Result<(PathBuf, usize)> {
+    let archive_len = fs::metadata(archive_path)?.len();
+    if archive_len > limits.archive {
+        return Err(std::io::Error::other(format!(
+            "归档文件 {} 过大（上限 {}），请先解压其内部分卷",
+            crate::fs::format_size(archive_len),
+            crate::fs::format_size(limits.archive)
+        )));
+    }
     let data = fs::read(archive_path)?;
     let arch = AnyArchive::open(archive_path, data)?;
     let entries = arch.entries();
+    check_entry_limits(&entries, archive_len, limits).map_err(std::io::Error::other)?;
     use std::collections::BTreeSet;
     let roots: BTreeSet<&str> = entries
         .iter()
@@ -260,13 +362,20 @@ pub fn extract_smart(archive_path: &Path, dest_parent: &Path) -> std::io::Result
         target
     };
     fs::create_dir_all(&target)?;
-    let count = extract_opened(&arch, &entries, &target)?;
+    let count = extract_opened(&arch, &entries, &target, limits)?;
     Ok((target, count))
 }
 
 /// 把已打开的归档条目写入 dest（内部共用）。
-fn extract_opened(arch: &AnyArchive, entries: &[Entry], dest: &Path) -> std::io::Result<usize> {
+/// 实际写出的字节数也累计校验：头部尺寸可以造假，真实解压体积才是轰炸的实质。
+fn extract_opened(
+    arch: &AnyArchive,
+    entries: &[Entry],
+    dest: &Path,
+    limits: ExtractLimits,
+) -> std::io::Result<usize> {
     let mut count = 0usize;
+    let mut written = 0u64;
     for (idx, e) in entries.iter().enumerate() {
         let dest = safe_join(dest, &e.name)
             .ok_or_else(|| std::io::Error::other(format!("非法归档内路径：{}", e.name)))?;
@@ -277,6 +386,15 @@ fn extract_opened(arch: &AnyArchive, entries: &[Entry], dest: &Path) -> std::io:
                 fs::create_dir_all(p)?;
             }
             let blob = arch.read(idx, None)?;
+            written = written.saturating_add(blob.len() as u64);
+            if written > limits.total {
+                // 已写出的文件保留（不回滚用户数据），只停止继续展开
+                return Err(std::io::Error::other(format!(
+                    "解压超过总量上限 {}（已写出 {}），已停止；若为可信归档请调高限额",
+                    crate::fs::format_size(limits.total),
+                    crate::fs::format_size(written)
+                )));
+            }
             fs::write(&dest, &blob)?;
             count += 1;
         }
@@ -489,6 +607,66 @@ fn file_name_str(p: &Path) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Zip Bomb 防守：声明尺寸超过限额必须在读盘之前就被拒
+    #[test]
+    fn test_extract_limits_reject_bomb() {
+        let mk = |name: &str, size: u64| Entry {
+            name: name.to_string(),
+            size,
+            is_dir: false,
+            mtime: None,
+            encrypted: false,
+        };
+        let limits = ExtractLimits {
+            total: 1000,
+            entry: 600,
+            archive: 10_000,
+        };
+        // 正常：总量 900 在限内
+        assert!(check_entry_limits(&[mk("a", 400), mk("b", 500)], 100, limits).is_ok());
+        // 单条目超限
+        let e = check_entry_limits(&[mk("big", 700)], 100, limits).unwrap_err();
+        assert!(e.contains("单条目上限"), "文案不对：{e}");
+        // 总量超限
+        let e = check_entry_limits(&[mk("a", 600), mk("b", 600)], 100, limits).unwrap_err();
+        assert!(e.contains("总量"), "文案不对：{e}");
+        // 归档本身上限
+        let e = check_entry_limits(&[mk("a", 1)], 20_000, limits).unwrap_err();
+        assert!(e.contains("超过") && e.contains("上限"), "文案不对：{e}");
+        // 目录不参与累加
+        let mut d = mk("dir", u64::MAX);
+        d.is_dir = true;
+        assert!(check_entry_limits(&[d, mk("a", 10)], 10, limits).is_ok());
+    }
+
+    /// 真实归档走带限额的完整链路：小额限制下解压应报错
+    #[test]
+    fn test_extract_with_limits_on_real_zip() {
+        let tmp = tmp_dir("limits");
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), vec![b'a'; 200]).unwrap();
+        let arc = tmp.join("t.zip");
+        pack_zip(std::slice::from_ref(&src), &arc).unwrap();
+        // 限额极小 → 必须拒绝
+        let tiny = ExtractLimits {
+            total: 10,
+            entry: 10,
+            archive: 10 * 1024 * 1024,
+        };
+        let dst = tmp.join("out");
+        fs::create_dir_all(&dst).unwrap();
+        let err = extract_with_limits(&arc, &dst, tiny).unwrap_err();
+        assert!(
+            err.to_string().contains("单条目上限") || err.to_string().contains("总量"),
+            "应因限额失败：{err}"
+        );
+        // 默认限额 → 成功
+        let n = extract_with_limits(&arc, &dst, DEFAULT_EXTRACT_LIMITS).unwrap();
+        assert_eq!(n, 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("wfm_sak_{}_{}", tag, std::process::id()));
