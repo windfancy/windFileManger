@@ -4,6 +4,127 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// 远程密码的落盘编码：DPAPI（当前用户）加密后转 hex，前缀 `dpapi:` 标识。
+/// 旧配置里是明文，加载时原样保留，下次保存自动转成密文。
+const DPAPI_PREFIX: &str = "dpapi:";
+
+fn to_hex(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// DPAPI 加密（绑当前用户，拷到别机/别的用户解不开）
+#[cfg(windows)]
+fn dpapi_protect(plain: &str) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_bytes().as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return None;
+    }
+    let v =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
+    unsafe { windows_sys::Win32::Foundation::LocalFree(out_blob.pbData as *mut core::ffi::c_void) };
+    Some(v)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(blob: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: blob.len() as u32,
+        pbData: blob.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return None;
+    }
+    let v =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
+    unsafe { windows_sys::Win32::Foundation::LocalFree(out_blob.pbData as *mut core::ffi::c_void) };
+    String::from_utf8(v).ok()
+}
+
+/// 落盘前：明文密码 -> `dpapi:<hex>`
+fn encode_pass(p: &str) -> String {
+    if p.is_empty() || p.starts_with(DPAPI_PREFIX) {
+        return p.to_string();
+    }
+    #[cfg(windows)]
+    if let Some(enc) = dpapi_protect(p) {
+        return format!("{DPAPI_PREFIX}{}", to_hex(&enc));
+    }
+    // 加密失败（极少见）：宁可不存也不退化为明文
+    String::new()
+}
+
+/// 加载后：`dpapi:<hex>` -> 明文；无前缀视为旧版明文配置
+fn decode_pass(p: &str) -> String {
+    let Some(hex) = p.strip_prefix(DPAPI_PREFIX) else {
+        return p.to_string();
+    };
+    #[cfg(windows)]
+    if let Some(blob) = from_hex(hex)
+        && let Some(plain) = dpapi_unprotect(&blob)
+    {
+        return plain;
+    }
+    // 解不开（换了机器/用户）：留空，让用户重新输入，不报错刷屏
+    String::new()
+}
+
 /// 当前配置 schema 版本。结构变更时递增，并在 load_from 里按需迁移。
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
@@ -250,7 +371,13 @@ pub fn load_from(path: &Path) -> Config {
         Err(_) => return Config::default(),
     };
     match toml::from_str::<Config>(&s) {
-        Ok(c) => c,
+        Ok(mut c) => {
+            // 远程密码在内存中以明文存在，落盘时再加密
+            for r in c.remotes.iter_mut() {
+                r.pass = decode_pass(&r.pass);
+            }
+            c
+        }
         Err(e) => {
             let bad = path.with_extension("toml.bad");
             let _ = std::fs::rename(path, &bad);
@@ -270,7 +397,12 @@ pub fn save_to(cfg: &Config, path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let Ok(s) = toml::to_string_pretty(cfg) else {
+    // 密码字段落盘前转成 DPAPI 密文（其余字段原样）
+    let mut encrypted_copy = cfg.clone();
+    for r in encrypted_copy.remotes.iter_mut() {
+        r.pass = encode_pass(&r.pass);
+    }
+    let Ok(s) = toml::to_string_pretty(&encrypted_copy) else {
         return;
     };
     let tmp = path.with_extension("toml.tmp");
@@ -429,6 +561,66 @@ mod tests {
         assert!(cfg2.restored_tabs().is_none());
         // 空配置 → None
         assert!(Config::default().restored_tabs().is_none());
+    }
+
+    #[test]
+    fn test_hex_roundtrip() {
+        for v in [
+            vec![],
+            vec![0u8],
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+            (0u8..=255).collect(),
+        ] {
+            let h = to_hex(&v);
+            assert_eq!(from_hex(&h).unwrap(), v);
+        }
+        assert!(from_hex("abc").is_none(), "奇数长度应拒绝");
+        assert!(from_hex("zz").is_none(), "非十六进制应拒绝");
+    }
+
+    /// 密码落盘不得出现明文：写入后再读回应还原明文
+    #[test]
+    fn test_remote_pass_encrypted_at_rest() {
+        let dir = std::env::temp_dir().join(format!("wfm_dpapi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        let secret = "S3cret-Passw0rd";
+        let cfg = Config {
+            remotes: vec![RemoteItem {
+                kind: "smb".into(),
+                name: "nas".into(),
+                url: "\\\\nas\\media".into(),
+                user: "bob".into(),
+                pass: secret.into(),
+            }],
+            ..Default::default()
+        };
+        save_to(&cfg, &p);
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains(secret), "配置文件里出现了明文密码：{raw}");
+        assert!(raw.contains("dpapi:"), "应标记为 DPAPI 密文");
+        // 读回：内存中仍是明文，且能正常使用
+        let back = load_from(&p);
+        assert_eq!(back.remotes[0].pass, secret);
+        assert_eq!(back.remotes[0].user, "bob");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 旧版配置里的明文密码仍可用（下次保存才转密文）
+    #[test]
+    fn test_legacy_plaintext_pass_accepted() {
+        let dir = std::env::temp_dir().join(format!("wfm_legacy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(
+            &p,
+            "schema_version = 1\n\n[[remotes]]\nkind = \"smb\"\nname = \"nas\"\nurl = \"\\\\\\\\nas\\\\media\"\nuser = \"bob\"\npass = \"old-plain\"\n",
+        )
+        .unwrap();
+        assert_eq!(load_from(&p).remotes[0].pass, "old-plain");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
