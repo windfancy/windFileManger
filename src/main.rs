@@ -1957,10 +1957,13 @@ fn main() {
             if pat.trim().is_empty() {
                 return;
             }
-            // Tab 级搜索：根路径 = 当前标签路径（秒搜结果按此过滤，递归搜索以此为根）
-            let root_dir =
-                st_global().borrow().active_tab().current().to_string_lossy().into_owned();
-            let root_filter = PathBuf::from(&root_dir);
+            // Tab 级搜索：根路径 = 当前标签路径（下推进查询，递归搜索以此为根）
+            let root_dir = st_global()
+                .borrow()
+                .active_tab()
+                .current()
+                .to_string_lossy()
+                .into_owned();
             if let Some(h) = st_global().borrow_mut().search.take() {
                 h.cancel();
             }
@@ -1990,25 +1993,22 @@ fn main() {
             let backend = instant::detect_backend();
             eprintln!("[秒搜] 后端={backend:?} pattern={pat:?} root={root_dir:?}");
             match backend {
-                // 自建全盘索引：内存全表线性扫描 → 结果限定当前标签路径子树
+                // 自建全盘索引：内存全表扫描，搜索根下推到扫描循环内
                 instant::Backend::OwnIndex => {
                     let wb = app.as_weak();
                     let wf = app.as_weak();
                     let pat2 = pat.clone();
                     std::thread::spawn(move || {
                         let t0 = std::time::Instant::now();
-                        let q = instant::parse_query(&pat2);
+                        // 搜索根必须在 index_query 内部生效：先截断再过滤会因全局
+                        // index 顺序（盘符升序）把子树内命中整批丢掉 → 界面 0 结果
+                        let mut q = instant::parse_query(&pat2);
+                        q.set_scope(&root_dir);
                         let hits = instant::index_query(&q, instant::MAX_RESULTS);
-                        let total = hits.len();
-                        // 限定 tab 当前路径子树（Path::starts_with 语义，无盘符误匹配）
-                        let hits: Vec<_> = hits
-                            .into_iter()
-                            .filter(|h| Path::new(&h.path).starts_with(&root_filter))
-                            .collect();
                         eprintln!(
-                            "[秒搜 索引] pattern={pat2:?} root={root_filter:?} 命中={}/{} 耗时={:?}",
+                            "[秒搜 索引] pattern={pat2:?} scope={:?} 命中={} 耗时={:?}",
+                            q.scope_str(),
                             hits.len(),
-                            total,
                             t0.elapsed()
                         );
                         push_hits_to_ui(wb, hits, sgen);
@@ -2036,8 +2036,16 @@ fn main() {
                                     .into_iter()
                                     .map(|(name, path)| {
                                         let is_dir = std::path::Path::new(&path).is_dir();
-                                        let ext = if is_dir { String::new() } else { fs::ext_of(&name) };
-                                        let cat = if is_dir { fs::CAT_FOLDER } else { fs::category_for_ext(&ext) };
+                                        let ext = if is_dir {
+                                            String::new()
+                                        } else {
+                                            fs::ext_of(&name)
+                                        };
+                                        let cat = if is_dir {
+                                            fs::CAT_FOLDER
+                                        } else {
+                                            fs::category_for_ext(&ext)
+                                        };
                                         EntryData {
                                             name: name.into(),
                                             path: path.into(),

@@ -115,6 +115,36 @@ pub struct Query {
     alts: Vec<Vec<Term>>,
     /// 是否含 path: 词（扫描时才取父目录路径）
     has_path: bool,
+    /// 搜索根（折叠后的绝对路径）：只返回该子树内的条目。
+    /// 必须在扫描循环内先判子树再计入结果上限——若上层截断后再过滤，
+    /// 全局 index 顺序（盘符升序）会把子树内的命中整批丢掉（界面 0 结果）。
+    scope: Option<Vec<char>>,
+}
+
+/// 折叠并规范化搜索根：去尾部 `\`（盘根保留），统一小写
+fn fold_scope(root: &str) -> Option<Vec<char>> {
+    let r = root.trim();
+    if r.is_empty() {
+        return None;
+    }
+    let mut s = r.trim_end_matches('\\');
+    if s.len() == 2 && s.as_bytes()[1] == b':' {
+        // 盘根：保留 `d:\` 形状，否则 "d:" 无法成为 "d:\work" 的前缀
+        return Some(fold_str(&format!("{s}\\")));
+    }
+    if s.is_empty() {
+        s = "\\";
+    }
+    Some(fold_str(s))
+}
+
+/// 候选路径是否落在 scope 子树内（含 scope 自身；两者均已折叠）
+fn path_in_scope(p: &[char], scope: &[char]) -> bool {
+    if p.len() < scope.len() || p[..scope.len()] != *scope {
+        return false;
+    }
+    // 边界判定：scope 结尾已是分隔符，或下一个字符就是分隔符
+    matches!(p.get(scope.len()), None | Some('\\'))
 }
 
 fn fold_into(s: &str, out: &mut Vec<char>) {
@@ -375,7 +405,22 @@ pub fn parse_query(q: &str) -> Query {
             alts.push(terms);
         }
     }
-    Query { alts, has_path }
+    Query {
+        alts,
+        has_path,
+        scope: None,
+    }
+}
+
+impl Query {
+    /// 限定搜索根（如标签页当前目录）。空串/无效值 = 不限。
+    pub fn set_scope(&mut self, root: &str) {
+        self.scope = fold_scope(root);
+    }
+
+    pub fn scope_str(&self) -> Option<String> {
+        self.scope.as_ref().map(|s| s.iter().collect())
+    }
 }
 
 // ---------- 匹配原语 ----------
@@ -2036,6 +2081,9 @@ pub fn index_query(q: &Query, max_results: usize) -> Vec<Hit> {
     let mut out: Vec<Hit> = Vec::new();
     let mut name_buf: Vec<char> = Vec::with_capacity(64);
     let mut path_buf: Vec<char> = Vec::with_capacity(128);
+    // scope / path: 判定用的折叠路径缓存（dir_idx → 折叠路径）
+    let need_path = q.has_path || q.scope.is_some();
+    let mut dir_cache: HashMap<u32, Option<Vec<char>>> = HashMap::new();
     for (idx, e) in inner.entries.iter().enumerate() {
         if out.len() >= max_results {
             break;
@@ -2043,15 +2091,29 @@ pub fn index_query(q: &Query, max_results: usize) -> Vec<Hit> {
         if e.dead {
             continue;
         }
+        let mut scope_path: Option<&[char]> = None;
+        if need_path {
+            let pidx = if e.dir { idx as u32 } else { e.parent };
+            let folded = dir_cache
+                .entry(pidx)
+                .or_insert_with(|| inner.dir_paths.get(&pidx).map(|p| fold_str(p)));
+            scope_path = folded.as_deref();
+        }
+        // 搜索根下推：先剔掉子树外的条目，再计入结果上限
+        if let Some(scope) = q.scope.as_deref() {
+            match scope_path {
+                Some(p) if path_in_scope(p, scope) => {}
+                _ => continue,
+            }
+        }
         name_buf.clear();
         fold_into(&e.name, &mut name_buf);
-        // path: 词需要的路径（文件=父目录路径=全路径去掉文件名；目录=自身全路径）
+        // path: 词需要的路径（文件=父目录路径；目录=自身全路径）
         let path_f = if q.has_path {
-            let pidx = if e.dir { idx as u32 } else { e.parent };
-            match inner.dir_paths.get(&pidx) {
-                Some(p) => {
+            match scope_path {
+                Some(f) => {
                     path_buf.clear();
-                    fold_into(p, &mut path_buf);
+                    path_buf.extend_from_slice(f);
                     Some(path_buf.as_slice())
                 }
                 None => None,
@@ -2235,6 +2297,55 @@ mod tests {
     /// 按 path:<tag> 限定范围（全局索引跨测试共享，用唯一目录名隔离）
     fn scoped(tag: &str, rest: &str) -> Query {
         parse_query(&format!("path:{tag} {rest}"))
+    }
+
+    /// 回归：搜索根下推必须在结果截断之前生效。
+    /// 旧实现先取全局前 max_results 条、再按标签路径过滤，子树内命中会被前一个根
+    /// （盘符升序 C: 先于 D:）吃满配额而变成 0 结果。
+    #[test]
+    fn test_index_query_scope_before_truncation() {
+        let _g = index_test_lock();
+        let tag = format!("scope_{}", std::process::id());
+        let tmp = std::env::temp_dir().join(format!("wfm_inst_{tag}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // 根 A：6000 条同名文件（模拟先入索引的 C:）；根 B：3 条（模拟后入的 D:）
+        let (a, b) = (tmp.join("a"), tmp.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let ra = a.to_string_lossy().into_owned();
+        let rb = b.to_string_lossy().into_owned();
+        let ia = add_root(&ra);
+        let ib = add_root(&rb);
+        {
+            let mut inner = index_rw().write().unwrap();
+            for i in 0..6000 {
+                push_entry(&mut inner, ia, format!("zz{i}.txt"), false, 1, 0, 0);
+            }
+            for i in 0..3 {
+                push_entry(&mut inner, ib, format!("zzb{i}.txt"), false, 1, 0, 0);
+            }
+        }
+        // 不限根：被前 5000 条挤满（旧行为，用于对照）
+        assert_eq!(index_query(&parse_query("zz"), 5000).len(), 5000);
+        // 限定根 B：必须 3 条（旧实现会返回 0）
+        let mut q = parse_query("zz");
+        q.set_scope(&rb);
+        let hits = index_query(&q, 5000);
+        assert_eq!(hits.len(), 3, "scope 下推失效：{hits:?}");
+        assert!(hits.iter().all(|h| h.path.contains("\\b\\")));
+        // 尾部反斜杠规范化
+        let mut q2 = parse_query("zz");
+        q2.set_scope(&format!("{rb}\\"));
+        assert_eq!(index_query(&q2, 5000).len(), 3, "尾部反斜杠规范化失效");
+        // 边界：兄弟目录名相同前缀不得互相污染（b2 不应匹配 b）
+        std::fs::create_dir_all(tmp.join("b2")).unwrap();
+        let i2 = add_root(&tmp.join("b2").to_string_lossy());
+        {
+            let mut inner = index_rw().write().unwrap();
+            push_entry(&mut inner, i2, "zzb9.txt".into(), false, 1, 0, 0);
+        }
+        assert_eq!(index_query(&q, 5000).len(), 3, "前缀相同的兄弟目录被误计入");
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
