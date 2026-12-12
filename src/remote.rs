@@ -1654,7 +1654,7 @@ mod tests {
     #[test]
     fn test_is_remote() {
         assert!(is_remote(r"\\nas\media"));
-        assert!(is_remote(r"\\192.168.1.16"));
+        assert!(is_remote(r"\\127.0.0.1"));
         assert!(is_remote("ftp://h/"));
         assert!(is_remote("https://h:5006/"));
         assert!(is_remote("dlna://h"));
@@ -1665,15 +1665,12 @@ mod tests {
     #[test]
     fn test_host_key() {
         assert_eq!(host_key(r"\\NAS\media"), r"\\nas");
+        assert_eq!(host_key("ftp://127.0.0.1/public/x"), "ftp://127.0.0.1");
         assert_eq!(
-            host_key("ftp://192.168.1.16/public/x"),
-            "ftp://192.168.1.16"
+            host_key("https://127.0.0.1:5006/d/"),
+            "https://127.0.0.1:5006"
         );
-        assert_eq!(
-            host_key("https://192.168.1.16:5006/d/"),
-            "https://192.168.1.16:5006"
-        );
-        assert_eq!(host_key("dlna://192.168.1.16"), "dlna://192.168.1.16");
+        assert_eq!(host_key("dlna://127.0.0.1"), "dlna://127.0.0.1");
     }
 
     #[test]
@@ -1707,12 +1704,12 @@ mod tests {
 
     #[test]
     fn test_display_label() {
-        assert_eq!(display_label("ftp://192.168.1.16:21/public"), "public");
-        assert_eq!(display_label("ftp://192.168.1.16:21/"), "192.168.1.16:21");
+        assert_eq!(display_label("ftp://127.0.0.1:21/public"), "public");
+        assert_eq!(display_label("ftp://127.0.0.1:21/"), "127.0.0.1:21");
         assert_eq!(display_label(r"\\h\share"), "share");
         assert_eq!(
-            display_label("dlna://192.168.1.16:8200"),
-            "DLNA 192.168.1.16:8200"
+            display_label("dlna://127.0.0.1:8200"),
+            "DLNA 127.0.0.1:8200"
         );
     }
 
@@ -1827,31 +1824,31 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     fn test_parse_didl() {
         let didl = "&lt;DIDL-Lite xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot;&gt;\n&lt;container id=&quot;64&quot; parentID=&quot;0&quot; restricted=&quot;1&quot; searchable=&quot;1&quot; childCount=&quot;2&quot;&gt;&lt;dc:title&gt;Browse Folders&lt;/dc:title&gt;&lt;upnp:class&gt;object.container.storageFolder&lt;/upnp:class&gt;&lt;/container&gt;&lt;container id=&quot;1&quot; parentID=&quot;0&quot; childCount=&quot;7&quot;&gt;&lt;dc:title&gt;Music&lt;/dc:title&gt;&lt;/container&gt;&lt;/DIDL-Lite&gt;";
         let decoded = xml_unescape(didl);
-        let v = parse_didl(&decoded, "192.168.1.16:8200");
+        let v = parse_didl(&decoded, "127.0.0.1:8200");
         assert_eq!(v.len(), 2);
         assert!(v[0].is_dir);
         assert_eq!(v[0].name, "Browse Folders");
-        assert_eq!(v[0].path, "dlna://192.168.1.16:8200/64");
+        assert_eq!(v[0].path, "dlna://127.0.0.1:8200/64");
         assert_eq!(v[1].name, "Music");
     }
 
     #[test]
     fn test_parse_device_desc() {
-        let xml = r#"<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><URLBase>http://192.168.1.16:8200</URLBase><device><friendlyName>my-nsa</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType><serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId><controlURL>/Control/ContentDirectory</controlURL></service></serviceList></device></root>"#;
+        let xml = r#"<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><URLBase>http://127.0.0.1:8200</URLBase><device><friendlyName>my-nsa</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType><serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId><controlURL>/Control/ContentDirectory</controlURL></service></serviceList></device></root>"#;
         assert_eq!(
-            parse_device_desc(xml, "http://192.168.1.16:8200/description.xml").unwrap(),
-            "http://192.168.1.16:8200/Control/ContentDirectory"
+            parse_device_desc(xml, "http://127.0.0.1:8200/description.xml").unwrap(),
+            "http://127.0.0.1:8200/Control/ContentDirectory"
         );
     }
 
     #[test]
     fn test_parse_url() {
-        let u = parse_url("https://192.168.1.16:5006/d/").unwrap();
+        let u = parse_url("https://127.0.0.1:5006/d/").unwrap();
         assert!(u.https);
         assert_eq!(u.port, 5006);
         assert_eq!(u.path, "/d/");
-        assert!(parse_url("ftp://192.168.1.16").is_err()); // ftp 不走 parse_url
-        let u = parse_url("http://192.168.1.16:5005/").unwrap();
+        assert!(parse_url("ftp://127.0.0.1").is_err()); // ftp 不走 parse_url
+        let u = parse_url("http://127.0.0.1:5005/").unwrap();
         assert_eq!(u.port, 5005);
     }
 
@@ -1869,7 +1866,7 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     #[ignore]
     fn live_smb_shares() {
         let cred = live_cred();
-        let v = smb_list(r"\\192.168.1.16", Some(&cred)).expect("SMB 共享枚举失败");
+        let v = smb_list(r"\\127.0.0.1", Some(&cred)).expect("SMB 共享枚举失败");
         println!(
             "SMB 共享 {} 个：{:?}",
             v.len(),
@@ -1882,8 +1879,8 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     #[ignore]
     fn live_smb_share_dir() {
         let cred = live_cred();
-        let v = smb_list(r"\\192.168.1.16\public", Some(&cred)).expect("SMB 共享目录读取失败");
-        println!("\\\\192.168.1.16\\public {} 项：", v.len());
+        let v = smb_list(r"\\127.0.0.1\public", Some(&cred)).expect("SMB 共享目录读取失败");
+        println!("\\\\127.0.0.1\\public {} 项：", v.len());
         for e in v.iter().take(10) {
             println!("  {} {}", if e.is_dir { "[D]" } else { "[F]" }, e.name);
         }
@@ -1894,7 +1891,7 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     #[ignore]
     fn live_ftp_root() {
         let cred = live_cred();
-        let v = ftp_list("ftp://192.168.1.16:21/", Some(&cred)).expect("FTP 列目录失败");
+        let v = ftp_list("ftp://127.0.0.1:21/", Some(&cred)).expect("FTP 列目录失败");
         println!("FTP 根目录 {} 项：", v.len());
         for e in v.iter().take(12) {
             println!(
@@ -1915,7 +1912,7 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     #[ignore]
     fn live_webdav_root() {
         let cred = live_cred();
-        let v = dav_list("https://192.168.1.16:5006/", Some(&cred)).expect("WebDAV 列目录失败");
+        let v = dav_list("https://127.0.0.1:5006/", Some(&cred)).expect("WebDAV 列目录失败");
         println!("WebDAV 根 {} 项：", v.len());
         for e in v.iter().take(12) {
             println!(
@@ -1931,7 +1928,7 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     #[test]
     #[ignore]
     fn live_webdav_401() {
-        let r = dav_list("https://192.168.1.16:5006/", None);
+        let r = dav_list("https://127.0.0.1:5006/", None);
         let err = r.expect_err("无凭证应当失败");
         println!("无凭证错误提示：{err}");
         assert!(err.contains("账号密码") || err.contains("401"));
@@ -1940,7 +1937,7 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     #[test]
     #[ignore]
     fn live_dlna_browse() {
-        let v = dlna_list("dlna://192.168.1.16:8200").expect("DLNA 浏览失败");
+        let v = dlna_list("dlna://127.0.0.1:8200").expect("DLNA 浏览失败");
         println!("DLNA 根 {} 项：", v.len());
         for e in &v {
             println!(
@@ -1962,11 +1959,11 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     #[ignore]
     fn live_dlna_parent() {
         // 先拿一个子容器再取父
-        let v = dlna_list("dlna://192.168.1.16:8200").expect("DLNA 浏览失败");
+        let v = dlna_list("dlna://127.0.0.1:8200").expect("DLNA 浏览失败");
         let sub = v.iter().find(|e| e.is_dir).expect("无容器");
         let parent = dlna_parent(&sub.path).expect("取父容器失败");
         println!("{} → {}", sub.path, parent);
-        assert_eq!(parent, "dlna://192.168.1.16:8200/0");
+        assert_eq!(parent, "dlna://127.0.0.1:8200/0");
     }
 
     #[test]
@@ -1974,7 +1971,7 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     fn live_dlna_resolve_fallback() {
         // 绕过 SSDP：清缓存后直探（验证回退路径）
         DLNA_CACHE.lock().unwrap().clear();
-        let ctrl = dlna_resolve("192.168.1.16:8200").expect("解析控制 URL 失败");
+        let ctrl = dlna_resolve("127.0.0.1:8200").expect("解析控制 URL 失败");
         println!("控制 URL：{ctrl}");
         assert!(ctrl.contains("ContentDirectory"));
     }

@@ -43,6 +43,9 @@ fn main() {
     res.add_toolkit_include(true); // 让 rc.exe 能找到 windows.h
 
     res.set_icon("assets/app.ico");
+    // 清单：longPathAware（>260 字符路径，需系统 LongPathsEnabled 配合）
+    res.set_manifest_file("windfilemanger.manifest");
+    println!("cargo:rerun-if-changed=windfilemanger.manifest");
     res.set("ProductName", "windFileManger");
     res.set(
         "FileDescription",
