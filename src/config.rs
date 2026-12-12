@@ -196,6 +196,8 @@ impl ExtFilter {
 pub fn default_hotkeys() -> HashMap<String, String> {
     [
         ("delete", "Delete"),
+        ("delete-permanent", "Shift+Delete"),
+        ("undo", "Ctrl+Z"),
         ("rename", "F2"),
         ("copy", "Ctrl+C"),
         ("cut", "Ctrl+X"),
@@ -217,6 +219,8 @@ pub fn default_hotkeys() -> HashMap<String, String> {
 /// 动作名 → 设置页显示名（顺序即设置页展示顺序）
 pub const HOTKEY_ACTIONS: &[(&str, &str)] = &[
     ("delete", "删除到回收站"),
+    ("delete-permanent", "永久删除"),
+    ("undo", "撤销（改名/移动）"),
     ("rename", "重命名"),
     ("copy", "复制"),
     ("cut", "剪切"),

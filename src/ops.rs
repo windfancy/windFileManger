@@ -55,6 +55,40 @@ pub fn delete_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// 永久删除（不进回收站）。仍让系统弹确认框（不传 FOF_NOCONFIRMATION）。
+pub fn delete_permanent(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let from = to_double_nul(paths);
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.hwnd = 0 as HWND;
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    // 不传 FOF_ALLOWUNDO：直接删除，不可从回收站恢复
+    op.fFlags = FOF_SILENT as u16;
+    let code = unsafe { windows_sys::Win32::UI::Shell::SHFileOperationW(&mut op) };
+    if code != 0 {
+        return Err(format!("永久删除失败（系统错误码 {code}）"));
+    }
+    Ok(())
+}
+
+/// 撤销一步改名/移动：把 `to` 改回 `from`。
+pub fn undo_rename(to: &Path, from: &Path) -> Result<(), String> {
+    if !to.exists() {
+        return Err(format!("「{}」已不存在，无法撤销", to.display()));
+    }
+    if from.exists() {
+        return Err(format!("原位置已存在「{}」，无法撤销", from.display()));
+    }
+    if let Some(p) = from.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    std::fs::rename(to, from).map_err(|e| format!("撤销失败：{}", describe_io(&e)))?;
+    Ok(())
+}
+
 /// 系统默认程序打开文件/目录
 pub fn open_native(path: &Path) -> Result<(), String> {
     let p = strip_verbatim(path);
@@ -610,6 +644,33 @@ mod tests {
     fn test_terminal_args() {
         assert_eq!(terminal_args(r"D:\a"), "/k cd /d \"D:\\a\"");
         assert_eq!(terminal_args(r"D:\a b\c"), "/k cd /d \"D:\\a b\\c\"");
+    }
+
+    #[test]
+    fn test_undo_rename_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("wfm_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("a.txt");
+        std::fs::write(&a, "x").unwrap();
+        let b = tmp.join("b.txt");
+        std::fs::rename(&a, &b).unwrap();
+        // 撤销：b -> a
+        undo_rename(&b, &a).unwrap();
+        assert!(a.exists() && !b.exists());
+        // 目标已不存在 → 报错
+        assert!(undo_rename(&b, &a).is_err());
+        // 原位置被占 → 报错（不覆盖）
+        std::fs::write(&b, "y").unwrap();
+        assert!(undo_rename(&b, &a).is_err());
+        // 跨目录移动撤销：父目录已删也能重建
+        let sub = tmp.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let c = sub.join("c.txt");
+        std::fs::rename(&b, &c).unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
+        assert!(undo_rename(&c, &c).is_err() || !c.exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

@@ -59,6 +59,14 @@ impl Tab {
     }
 }
 
+/// 可撤销操作：改名与移动本质同构（把 to 改回 from）
+struct UndoOp {
+    from: PathBuf,
+    to: PathBuf,
+    /// 展示用动作文案（“重命名”/“移动”）
+    label: &'static str,
+}
+
 /// 等用户选冲突策略的粘贴任务（dialog-mode = 9）
 struct PendingPaste {
     cut: bool,
@@ -83,6 +91,8 @@ struct AppState {
     pending_paste: Option<PendingPaste>,
     /// 当前长任务的取消标志（粘贴/解压等）
     cancel_task: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// 可撤销操作栈（改名/移动的逆操作），最多 20 条
+    undo: Vec<UndoOp>,
     stats: tasks::StatsHandle,
     search: Option<tasks::SearchHandle>,
     load_gen: u64,
@@ -580,6 +590,7 @@ fn main() {
         clip: None,
         pending_paste: None,
         cancel_task: None,
+        undo: Vec::new(),
         stats: tasks::StatsHandle::new(),
         search: None,
         load_gen: 0,
@@ -1008,6 +1019,41 @@ fn main() {
         list_current(app, true);
     }
 
+    /// 记录一步可撤销操作（超过 20 条丢最旧）
+    fn push_undo(from: PathBuf, to: PathBuf, label: &'static str) {
+        let stl = st_global();
+        let mut s = stl.borrow_mut();
+        s.undo.push(UndoOp { from, to, label });
+        if s.undo.len() > 20 {
+            s.undo.remove(0);
+        }
+    }
+
+    /// Ctrl+Z：撤销最近一步改名/移动
+    fn undo_last(app: &AppWindow) {
+        let Some(op) = st_global().borrow_mut().undo.pop() else {
+            show_toast(app, "没有可撤销的操作（仅支持撤销改名与移动）".into());
+            return;
+        };
+        let (from, to) = (op.from.clone(), op.to.clone());
+        let label = op.label;
+        let weak = app.as_weak();
+        std::thread::spawn(move || {
+            let r = ops::undo_rename(&to, &from);
+            let _ = weak.upgrade_in_event_loop(move |w| match r {
+                Ok(_) => {
+                    show_toast(&w, format!("已撤销{label}：{}", from.display()));
+                    list_current(&w, true);
+                }
+                Err(e) => {
+                    // 撤销失败不放回栈（避免反复失败的消息），只报错
+                    show_error(&w, e);
+                    list_current(&w, true);
+                }
+            });
+        });
+    }
+
     fn selected_paths() -> Vec<PathBuf> {
         let stl = st_global();
         let s = stl.borrow();
@@ -1329,6 +1375,8 @@ fn main() {
             let (mut ok, mut skipped, mut failed) = (0usize, 0usize, 0usize);
             let mut errs: Vec<String> = Vec::new();
             let mut links = 0usize;
+            // 剪切成功的项记入撤销栈（Ctrl+Z 可回原位）
+            let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
             // 进度节流：最多每 120ms 刷一次 UI，避免每文件一次事件循环唤醒
             let mut last_push = std::time::Instant::now() - std::time::Duration::from_secs(1);
             let wprog = weak.clone();
@@ -1379,7 +1427,12 @@ fn main() {
                     )
                 };
                 match r {
-                    Ok(_) => ok += 1,
+                    Ok(_) => {
+                        ok += 1;
+                        if cut {
+                            moved.push((src.clone(), dst.clone()));
+                        }
+                    }
                     Err(e) => {
                         failed += 1;
                         // 原始错误与完整路径进日志，界面只给可操作信息
@@ -1400,6 +1453,9 @@ fn main() {
                     // 剪切已完成：源已移走，清掉剪贴板，否则下一次 Ctrl+V 会
                     // 对着一批不存在的路径报错
                     let _ = ops::clear_clipboard();
+                }
+                for (from, to) in moved {
+                    push_undo(from, to, "移动");
                 }
                 if links > 0 {
                     crate::flog!("[ops] 粘贴跳过 {links} 个 junction/符号链接（不跟随）");
@@ -2225,9 +2281,13 @@ fn main() {
                     }
                     let weak = app.as_weak();
                     std::thread::spawn(move || {
-                        let r = ops::rename_item(&PathBuf::from(old), &name);
+                        let src = PathBuf::from(&old);
+                        let r = ops::rename_item(&src, &name);
                         let _ = weak.upgrade_in_event_loop(move |w| match r {
-                            Ok(_) => list_current(&w, true),
+                            Ok(newp) => {
+                                push_undo(src, newp, "重命名");
+                                list_current(&w, true)
+                            }
                             Err(msg) => show_error(&w, msg),
                         });
                     });
@@ -2635,6 +2695,28 @@ fn main() {
                         delete_paths(&app, selected_paths());
                     }
                 }
+                Some("delete-permanent") => {
+                    if guard_local(&app) {
+                        let paths = selected_paths();
+                        if paths.is_empty() {
+                            show_error(&app, "请先选中要永久删除的条目".into());
+                        } else {
+                            app.global::<Logic>().set_busy(true);
+                            let weak = app.as_weak();
+                            std::thread::spawn(move || {
+                                let r = ops::delete_permanent(&paths);
+                                let _ = weak.upgrade_in_event_loop(move |w| {
+                                    w.global::<Logic>().set_busy(false);
+                                    if let Err(e) = r {
+                                        show_error(&w, e);
+                                    }
+                                    list_current(&w, true);
+                                });
+                            });
+                        }
+                    }
+                }
+                Some("undo") => undo_last(&app),
                 Some("rename") => {
                     let first = selected_paths().first().cloned();
                     if let Some(p) = first {
