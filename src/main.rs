@@ -3792,6 +3792,27 @@ fn sort_display(
 }
 
 #[cfg(test)]
+mod image_decode_tests {
+    /// 图片预览依赖 Slint 的图片解码器。默认 feature 集里并不包含
+    /// image-default-formats，缺了它 `load_from_path` 会直接失败，
+    /// 预览静默退化成元信息（用户看到“图片不显示”）。
+    #[test]
+    fn test_slint_can_decode_png() {
+        let p =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app_icon_preview.png");
+        assert!(p.exists(), "测试素材缺失：{}", p.display());
+        let img = slint::Image::load_from_path(&p);
+        assert!(
+            img.is_ok(),
+            "Slint 无法解码 PNG（图片预览不可用）：{:?}",
+            img.err()
+        );
+        let img = img.unwrap();
+        assert!(img.size().width > 0 && img.size().height > 0);
+    }
+}
+
+#[cfg(test)]
 mod size_and_sort_tests {
     use super::*;
 

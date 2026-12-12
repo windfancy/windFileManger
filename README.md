@@ -61,6 +61,19 @@ cargo fmt --check
 
 启动时会提示是否以管理员身份重启：管理员权限下才能直读 NTFS `$MFT` 建立完整全盘索引；否则自动降级为目录枚举，搜索范围受限。可在设置页关闭该提示。
 
+### release 体积取舍
+
+当前 release 产物约 **13 MB**（x64）。体积优化的四项措施（均已实测）：
+
+| 措施 | 效果 | 代价 |
+|---|---|---|
+| Slint 只开需要的 feature（`backend-winit` + `renderer-femtovg` + `renderer-software`，不开 `accessibility`/`system-tray`） | −1.6 MB | 无（无障碍树未实现；托盘未使用） |
+| `panic = "abort"` | −4.2 MB | panic 直接终止进程；后台线程已自查无“可失败数据上的 unwrap” |
+| 依赖用 `opt-level = "s"`、自有代码保持 `3` | −0.2 MB | 无（MFT 解析/索引查询仍 O3） |
+| 已开启 `lto + codegen-units=1 + strip` | — | 构建变慢（~2 分钟） |
+
+保留 CPU 渲染回退（`renderer-software`）约占 0.46 MB，换的是无 OpenGL/远程桌面环境下仍能启动。若要更小：去掉它可到 12.6 MB；全仓改 `opt-level = "s"` 可到 ~10.4 MB（热点变慢，不推荐）。
+
 ## 目录结构
 
 ```
