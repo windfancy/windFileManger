@@ -2099,12 +2099,22 @@ mod win {
 }
 
 // ============================================================
-// 单元测试（索引测试合并为单测试函数：OnceLock 全局索引不跨测试清理）
+// 单元测试
+//
+// 注意：INDEX 是进程级 OnceLock，多个测试并发增删条目会让「存 entries 下标」的
+// 结构（frn_dir / usn 状态）发生 ABA，出现与实现无关的偶发断言失败。
+// 所有触及全局索引的测试必须经 index_test_lock() 串行执行。
 // ============================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 全局索引测试互斥锁（防止跨测试的 entries 下标错位）
+    fn index_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn fold(s: &str) -> Vec<char> {
         fold_str(s)
@@ -2229,6 +2239,7 @@ mod tests {
 
     #[test]
     fn test_index_suite() {
+        let _g = index_test_lock();
         let tag = format!("s1_{}", std::process::id());
         let (rp, tmp) = build_test_tree(&tag);
         // 子串 / 大小写不敏感
@@ -2346,6 +2357,7 @@ mod tests {
 
     #[test]
     fn test_index_persist_roundtrip() {
+        let _g = index_test_lock();
         // 独立命名的文件树（全局索引跨测试共享，避免与 test_index_suite 的
         // 无 path 限定 OR 分支互相串扰）
         let tag = format!("persist_{}", std::process::id());
@@ -2459,6 +2471,7 @@ mod tests {
 
     #[test]
     fn test_snapshot_v3_frn_usn_roundtrip() {
+        let _g = index_test_lock();
         let tag = format!("snap3_{}", std::process::id());
         let tmp = std::env::temp_dir().join(format!("wfm_inst_{tag}"));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2515,6 +2528,7 @@ mod tests {
 
     #[test]
     fn test_usn_apply_idempotent() {
+        let _g = index_test_lock();
         let tag = format!("usnap_{}", std::process::id());
         let tmp = std::env::temp_dir().join(format!("wfm_inst_{tag}"));
         let _ = std::fs::remove_dir_all(&tmp);
