@@ -81,6 +81,8 @@ struct AppState {
     clip: Option<(bool, Vec<PathBuf>)>,
     /// 等用户选冲突策略的粘贴任务
     pending_paste: Option<PendingPaste>,
+    /// 当前长任务的取消标志（粘贴/解压等）
+    cancel_task: Option<Arc<std::sync::atomic::AtomicBool>>,
     stats: tasks::StatsHandle,
     search: Option<tasks::SearchHandle>,
     load_gen: u64,
@@ -577,6 +579,7 @@ fn main() {
         entries: Vec::new(),
         clip: None,
         pending_paste: None,
+        cancel_task: None,
         stats: tasks::StatsHandle::new(),
         search: None,
         load_gen: 0,
@@ -1315,11 +1318,34 @@ fn main() {
         policy: ops::ConflictPolicy,
     ) {
         app.global::<Logic>().set_busy(true);
+        app.global::<Logic>().set_progress_text(SharedString::new());
         let weak = app.as_weak();
         std::thread::spawn(move || {
-            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                // 交给 UI 的「取消」按钮置位
+                st_global().borrow_mut().cancel_task = Some(Arc::clone(&cancel));
+            }
             let (mut ok, mut skipped, mut failed) = (0usize, 0usize, 0usize);
             let mut errs: Vec<String> = Vec::new();
+            let mut links = 0usize;
+            // 进度节流：最多每 120ms 刷一次 UI，避免每文件一次事件循环唤醒
+            let mut last_push = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            let wprog = weak.clone();
+            let mut on_progress = move |done: u64, cur: &Path| {
+                if last_push.elapsed() < std::time::Duration::from_millis(120) {
+                    return;
+                }
+                last_push = std::time::Instant::now();
+                let name = cur
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let txt = format!("已复制 {} · {name}", fs::format_size(done));
+                let _ = wprog.upgrade_in_event_loop(move |w| {
+                    w.global::<Logic>().set_progress_text(txt.into());
+                });
+            };
             for src in &sources {
                 let name = src
                     .file_name()
@@ -1346,7 +1372,11 @@ fn main() {
                 let r = if cut {
                     ops::move_one(src, &dst, &cancel).map(|_| ())
                 } else {
-                    ops::copy_recursive(src, &dst, &cancel).map(|_| ())
+                    ops::copy_recursive_with_progress(src, &dst, &cancel, &mut on_progress).map(
+                        |s| {
+                            links += s.skipped_links;
+                        },
+                    )
                 };
                 match r {
                     Ok(_) => ok += 1,
@@ -1364,10 +1394,15 @@ fn main() {
             }
             let _ = weak.upgrade_in_event_loop(move |w| {
                 w.global::<Logic>().set_busy(false);
+                w.global::<Logic>().set_progress_text(SharedString::new());
+                st_global().borrow_mut().cancel_task = None;
                 if cut && failed == 0 {
                     // 剪切已完成：源已移走，清掉剪贴板，否则下一次 Ctrl+V 会
                     // 对着一批不存在的路径报错
                     let _ = ops::clear_clipboard();
+                }
+                if links > 0 {
+                    crate::flog!("[ops] 粘贴跳过 {links} 个 junction/符号链接（不跟随）");
                 }
                 if !errs.is_empty() {
                     // 明细取前 5 条，避免错误弹窗被大列表撑爆
@@ -2063,6 +2098,14 @@ fn main() {
     }
 
     // 文件操作（远程目录守卫）
+    {
+        // 取消当前长任务（粘贴/复制）：置位 worker 的 AtomicBool
+        logic.on_cancel_task(|| {
+            if let Some(c) = st_global().borrow().cancel_task.clone() {
+                c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
     {
         // 打开路径输入框（Ctrl+L）：模式 4 的对话框，预填当前路径
         let app2 = app.as_weak();

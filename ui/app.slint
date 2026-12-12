@@ -188,6 +188,9 @@ export global Logic {
     in property <bool> has-toast;
     in property <bool> toast-error;  // true=红色错误 / false=绿色成功
     in property <bool> busy;
+    // 长任务进度文案（粘贴/复制时显示）与取消入口
+    in-out property <string> progress-text: "";
+    callback cancel-task();
 
     // 右键菜单
     in property <int> menu-mode;         // 0 条目 1 背景 2 收藏项
@@ -236,8 +239,7 @@ export global Logic {
 
     // 对话框
     callback dialog-ok(string);
-    callback dialog-cancel();
-    // 粘贴冲突处理：0=全部替换 / 1=全部跳过 / 2=自动改名 / 3=取消
+    callback dialog-cancel();    // 粘贴冲突处理：0=全部替换 / 1=全部跳过 / 2=自动改名 / 3=取消
     callback conflict-choice(int);
     in-out property <int> conflict-count;   // 冲突项数（用于提示文案）
 
@@ -1287,12 +1289,23 @@ export component AppWindow inherits Window {
                 padding-right: 10px;
                 spacing: 16px;
                 Text {
-                    text: Logic.searching ? "🔍 搜索中…（可取消）" : (Logic.busy ? "处理中…" : "\{Logic.status-count} 项 · 已选 \{Logic.status-selected} 项 \{Logic.status-size}");
+                    text: Logic.searching ? "🔍 搜索中…（可取消）"
+                        : (Logic.busy ? (Logic.progress-text == "" ? "处理中…" : Logic.progress-text) : "\{Logic.status-count} 项 · 已选 \{Logic.status-selected} 项 \{Logic.status-size}");
                     font-size: 12px;
                     color: Theme.fg-secondary;
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
+                }
+                // 长任务取消按钮（仅 busy 时出现）
+                if (Logic.busy) : Rectangle {
+                    width: 56px;
+                    height: 20px;
+                    border-radius: 4px;
+                    border-width: 1px; border-color: Theme.border;
+                    background: cbt.has-hover ? Theme.btn-hover : Theme.btn-bg;
+                    cbt := TouchArea { clicked => { Logic.cancel-task(); } mouse-cursor: pointer; }
+                    Text { text: "取消"; font-size: 12px; color: Theme.fg; horizontal-alignment: center; vertical-alignment: center; }
                 }
                 Rectangle {}
                 Text {

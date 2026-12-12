@@ -399,7 +399,19 @@ pub fn copy_recursive(
     dst_root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<CopyStats> {
-    copy_recursive_at(src, dst_root, cancel, 0)
+    copy_recursive_with_progress(src, dst_root, cancel, &mut |_, _| {})
+}
+
+/// 带进度回调的复制：每写完一个文件回调一次（累计字节数, 当前文件路径）。
+/// 回调在复制线程上执行，调用方负责节流，不能在里面做重活。
+pub fn copy_recursive_with_progress(
+    src: &Path,
+    dst_root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &mut dyn FnMut(u64, &Path),
+) -> std::io::Result<CopyStats> {
+    let mut done = 0u64;
+    copy_recursive_at(src, dst_root, cancel, 0, &mut done, on_progress)
 }
 
 const MAX_COPY_DEPTH: usize = 64;
@@ -409,6 +421,8 @@ fn copy_recursive_at(
     dst_root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
     depth: usize,
+    done: &mut u64,
+    on_progress: &mut dyn FnMut(u64, &Path),
 ) -> std::io::Result<CopyStats> {
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Relaxed) {
@@ -439,7 +453,7 @@ fn copy_recursive_at(
         let items: Vec<std::fs::DirEntry> = std::fs::read_dir(src)?.collect::<Result<_, _>>()?;
         for e in items {
             let d = dst_root.join(e.file_name());
-            let s = copy_recursive_at(&e.path(), &d, cancel, depth + 1)?;
+            let s = copy_recursive_at(&e.path(), &d, cancel, depth + 1, done, on_progress)?;
             stats.bytes += s.bytes;
             stats.skipped_links += s.skipped_links;
         }
@@ -454,6 +468,8 @@ fn copy_recursive_at(
         }
         // std::fs::copy 在 Windows 上走 CopyFileExW，已保留文件属性与时间戳
         let n = std::fs::copy(src, dst_root)?;
+        *done = done.saturating_add(n);
+        on_progress(*done, src);
         Ok(CopyStats {
             bytes: n,
             skipped_links: 0,
@@ -594,6 +610,51 @@ mod tests {
     fn test_terminal_args() {
         assert_eq!(terminal_args(r"D:\a"), "/k cd /d \"D:\\a\"");
         assert_eq!(terminal_args(r"D:\a b\c"), "/k cd /d \"D:\\a b\\c\"");
+    }
+
+    #[test]
+    fn test_copy_progress_reports_bytes() {
+        let tmp = std::env::temp_dir().join(format!("wfm_prog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), vec![b'a'; 100]).unwrap();
+        std::fs::write(src.join("b.txt"), vec![b'b'; 250]).unwrap();
+        let dst = tmp.join("dst");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut calls: Vec<(u64, String)> = Vec::new();
+        let stats = copy_recursive_with_progress(&src, &dst, &cancel, &mut |done, p| {
+            calls.push((done, p.file_name().unwrap().to_string_lossy().into_owned()));
+        })
+        .unwrap();
+        assert_eq!(stats.bytes, 350);
+        assert_eq!(calls.len(), 2, "每个文件应回调一次：{calls:?}");
+        // 累计字节单调递增，且最后一次等于总量
+        assert!(calls[0].0 < calls[1].0);
+        assert_eq!(calls[1].0, 350);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// 取消必须在复制下一个文件前生效
+    #[test]
+    fn test_copy_cancel_stops_progress() {
+        let tmp = std::env::temp_dir().join(format!("wfm_cancel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..5 {
+            std::fs::write(src.join(format!("f{i}.bin")), vec![0u8; 10]).unwrap();
+        }
+        let dst = tmp.join("dst");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut n = 0;
+        let r = copy_recursive_with_progress(&src, &dst, &cancel, &mut |_, _| {
+            n += 1;
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(r.is_err(), "取消后应返回错误");
+        assert_eq!(n, 1, "取消应只放行第一个文件：{n}");
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
