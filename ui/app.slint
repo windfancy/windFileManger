@@ -1346,7 +1346,7 @@ export component AppWindow inherits Window {
                 spacing: 4px;
                 // 条目菜单 (mode 0)：打开/显示/复制/剪切/重命名/压缩/解压/哈希/删除
                 if (Logic.menu-mode == 0) : Rectangle {
-                    height: Logic.multi-mode ? (Logic.search-active ? 540px : 506px) : (Logic.search-active ? 506px : 472px);
+                    height: Logic.multi-mode ? (Logic.search-active ? 596px : 562px) : (Logic.search-active ? 562px : 528px);
                     VerticalLayout {
                         spacing: 4px;
                         MenuRow { label: "打开"; clicked => { context-menu.close(); Logic.menu-action(1); } }
@@ -1362,9 +1362,12 @@ export component AppWindow inherits Window {
                         MenuRow { label: "解压到当前目录（zip/7z/tar/gz/xz）"; clicked => { context-menu.close(); Logic.menu-action(15); } }
                         if (Logic.multi-mode) : MenuRow { label: "批量解压到各自目录"; clicked => { context-menu.close(); Logic.menu-action(21); } }
                         MenuRow { label: "计算哈希"; clicked => { context-menu.close(); Logic.menu-action(16); } }
+                        MenuRow { label: "属性"; clicked => { context-menu.close(); Logic.menu-action(23); } }
+                        MenuRow { label: "打开方式…"; clicked => { context-menu.close(); Logic.menu-action(24); } }
                         MenuRow { label: "查看路径"; clicked => { context-menu.close(); Logic.menu-action(19); } }
                         MenuRow { label: "收藏此文件夹"; clicked => { context-menu.close(); Logic.menu-action(20); } }
                         MenuRow { label: "删除到回收站"; danger: true; clicked => { context-menu.close(); Logic.menu-action(6); } }
+                        MenuRow { label: "永久删除"; danger: true; clicked => { context-menu.close(); Logic.menu-action(25); } }
                     }
                 }
                 // 背景菜单 (mode 1)：粘贴/新建/刷新/收藏/显示

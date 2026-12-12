@@ -3309,6 +3309,63 @@ fn main() {
                     l.set_dialog_path(p.into());
                     l.set_dialog_mode(6);
                 }
+                25 => {
+                    // 永久删除（右键入口；快捷键是 Shift+Delete）
+                    if !guard_local(&app) {
+                        return;
+                    }
+                    let paths = if mode == 0 {
+                        vec![PathBuf::from(entry.path.to_string())]
+                    } else {
+                        selected_paths()
+                    };
+                    if paths.is_empty() {
+                        return;
+                    }
+                    let weak = app.as_weak();
+                    std::thread::spawn(move || {
+                        let r = ops::delete_permanent(&paths);
+                        let _ = weak.upgrade_in_event_loop(move |w| {
+                            if let Err(e) = r {
+                                show_error(&w, e);
+                            }
+                            list_current(&w, true);
+                        });
+                    });
+                }
+                23 => {
+                    // 属性（系统属性面板）
+                    if mode != 0 {
+                        return;
+                    }
+                    let p = PathBuf::from(entry.path.to_string());
+                    let weak = app.as_weak();
+                    std::thread::spawn(move || {
+                        let r = ops::show_properties(&p);
+                        let _ = weak.upgrade_in_event_loop(move |w| {
+                            if let Err(e) = r {
+                                show_error(&w, e);
+                            }
+                        });
+                    });
+                }
+                24 => {
+                    // 打开方式…（系统对话框；目录不适用）
+                    if mode != 0 || entry.is_dir {
+                        show_error(&app, "「打开方式」仅对文件可用".into());
+                        return;
+                    }
+                    let p = PathBuf::from(entry.path.to_string());
+                    let weak = app.as_weak();
+                    std::thread::spawn(move || {
+                        let r = ops::open_with_dialog(&p);
+                        let _ = weak.upgrade_in_event_loop(move |w| {
+                            if let Err(e) = r {
+                                show_error(&w, e);
+                            }
+                        });
+                    });
+                }
                 20 => {
                     // 收藏此文件夹
                     if mode != 0 {

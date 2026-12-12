@@ -128,6 +128,46 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 打开系统属性面板（Shell 的 properties verb）
+pub fn show_properties(path: &Path) -> Result<(), String> {
+    let verb = wide("properties");
+    let file = wide(&strip_verbatim(path));
+    let r = unsafe {
+        ShellExecuteW(
+            0 as HWND,
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            5,
+        )
+    };
+    if r as isize <= 32 {
+        return Err("无法打开属性面板".to_string());
+    }
+    Ok(())
+}
+
+/// 打开“选择打开方式”对话框（Shell 的 openas verb）
+pub fn open_with_dialog(path: &Path) -> Result<(), String> {
+    let verb = wide("openas");
+    let file = wide(&strip_verbatim(path));
+    let r = unsafe {
+        ShellExecuteW(
+            0 as HWND,
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            5,
+        )
+    };
+    if r as isize <= 32 {
+        return Err("无法打开「打开方式」对话框".to_string());
+    }
+    Ok(())
+}
+
 /// 用系统默认处理器打开 shell: 虚拟路径或 URL（ftp://、http(s)://、dlna://）
 pub fn open_shell_uri(uri: &str) -> Result<(), String> {
     let verb = wide("open");
