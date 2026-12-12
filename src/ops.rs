@@ -49,6 +49,7 @@ pub fn delete_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
     op.fFlags = (FOF_ALLOWUNDO | FOF_SILENT) as u16;
     let code = unsafe { windows_sys::Win32::UI::Shell::SHFileOperationW(&mut op) };
     if code != 0 {
+        // SHFileOperation 的返回码与 Win32 错误码不是同一空间，只能直接报出
         return Err(format!("删除失败（系统错误码 {code}）"));
     }
     Ok(())
@@ -321,6 +322,35 @@ pub fn clipboard_is_cut() -> bool {
     cut
 }
 
+// ---- 错误翻译 ----
+
+/// 把 `std::io::Error` 翻译成可操作的提示，并保留 Windows 错误码便于排障。
+/// Windows 原始消息（“Performing an operation on a file that is read-only...”）
+/// 对中文用户不可读；“系统错误码 32”也看不出是“文件被占用”。
+pub fn describe_io(e: &std::io::Error) -> String {
+    let code = e.raw_os_error();
+    let hint = match code {
+        Some(2) => "找不到文件或目录（可能已被移动或删除）",
+        Some(3) => "找不到路径（上级目录不存在）",
+        Some(5) => "拒绝访问（权限不足，或目标被系统保护）",
+        Some(19) => "介质写保护",
+        Some(21) => "设备未就绪（驱动器未插入或已断开）",
+        Some(32) => "文件正在被其他程序占用",
+        Some(33) => "文件被锁定（部分内容被其他进程占用）",
+        Some(39) | Some(112) => "磁盘空间不足",
+        Some(53) | Some(67) | Some(1231) => "网络路径不可用（连接已断开或无权限）",
+        Some(123) => "文件名或路径语法无效",
+        Some(145) => "目录非空",
+        Some(183) => "目标已存在",
+        Some(206) => "路径或文件名过长（超过系统限制）",
+        _ => return format!("{e}"),
+    };
+    match code {
+        Some(c) => format!("{hint}（错误码 {c}）"),
+        None => hint.to_string(),
+    }
+}
+
 // ---- 复制 / 移动（自实现，带唯一名处理）----
 
 /// 复制结果：字节总数 + 跳过的重解析点（junction/符号链接）数
@@ -518,7 +548,7 @@ pub fn create_new(dst_dir: &Path, name: &str, is_dir: bool) -> Result<PathBuf, S
     } else {
         std::fs::File::create(&p).map(|_| ())
     };
-    r.map_err(|e| format!("创建失败：{e}"))?;
+    r.map_err(|e| format!("创建失败：{}", describe_io(&e)))?;
     Ok(p)
 }
 
@@ -530,7 +560,7 @@ pub fn rename_item(old: &Path, new_name: &str) -> Result<PathBuf, String> {
     if dst.exists() {
         return Err(format!("「{new_name}」已存在"));
     }
-    std::fs::rename(old, &dst).map_err(|e| format!("重命名失败：{e}"))?;
+    std::fs::rename(old, &dst).map_err(|e| format!("重命名失败：{}", describe_io(&e)))?;
     Ok(dst)
 }
 
@@ -549,6 +579,29 @@ mod tests {
     fn test_terminal_args() {
         assert_eq!(terminal_args(r"D:\a"), "/k cd /d \"D:\\a\"");
         assert_eq!(terminal_args(r"D:\a b\c"), "/k cd /d \"D:\\a b\\c\"");
+    }
+
+    #[test]
+    fn test_describe_io_actionable() {
+        // 常见错误码都应给出中文可操作提示并保留原始码
+        for (code, kw) in [
+            (2, "找不到"),
+            (3, "找不到路径"),
+            (5, "拒绝访问"),
+            (32, "占用"),
+            (112, "空间不足"),
+            (53, "网络路径"),
+            (206, "过长"),
+            (145, "非空"),
+        ] {
+            let e = std::io::Error::from_raw_os_error(code);
+            let m = describe_io(&e);
+            assert!(m.contains(kw), "code {code} 文案不对：{m}");
+            assert!(m.contains(&code.to_string()), "code {code} 原始码丢失：{m}");
+        }
+        // 未知码回退系统消息，不吞掉信息
+        let e = std::io::Error::from_raw_os_error(9999);
+        assert!(!describe_io(&e).is_empty());
     }
 
     #[test]

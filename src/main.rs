@@ -897,7 +897,7 @@ fn main() {
             let res: Result<Vec<fs::RawEntry>, String> = if path_remote {
                 remote::list(&path_str, cred.as_ref())
             } else {
-                fs::list_dir(&path, show_hidden).map_err(|e| e.to_string())
+                fs::list_dir(&path, show_hidden).map_err(|e| ops::describe_io(&e))
             };
             let _ = weak.upgrade_in_event_loop(move |w| {
                 let st = st_global();
@@ -1142,7 +1142,8 @@ fn main() {
                     && let Err(e) = ops::clear_target(&dst)
                 {
                     failed += 1;
-                    errs.push(format!("{name}：{e}"));
+                    crate::flog!("[ops] 覆盖前清空失败 {}: {e:?}", dst.display());
+                    errs.push(format!("{name}：{}", ops::describe_io(&e)));
                     continue;
                 }
                 let r = if cut {
@@ -1154,7 +1155,13 @@ fn main() {
                     Ok(_) => ok += 1,
                     Err(e) => {
                         failed += 1;
-                        errs.push(format!("{name}：{e}"));
+                        // 原始错误与完整路径进日志，界面只给可操作信息
+                        crate::flog!(
+                            "[ops] 粘贴失败 {} -> {}: {e:?}",
+                            src.display(),
+                            dst.display()
+                        );
+                        errs.push(format!("{name}：{}", ops::describe_io(&e)));
                     }
                 }
             }
