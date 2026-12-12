@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// 当前配置 schema 版本。结构变更时递增，并在 load_from 里按需迁移。
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
 /// 远程访问条目：kind = smb / ftp / webdav / dlna
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -20,6 +23,8 @@ pub struct RemoteItem {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
+    /// 配置 schema 版本：后续字段迁移的依据（旧文件无此字段时取默认值）
+    pub schema_version: u32,
     pub window_w: f32,
     pub window_h: f32,
     /// 退出时是否最大化（还原尺寸另存，不取最大化尺寸）
@@ -138,6 +143,7 @@ pub fn default_ext_filters() -> Vec<ExtFilter> {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
             window_w: 1180.0,
             window_h: 760.0,
             window_max: false,
@@ -232,23 +238,108 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load() -> Config {
-    match std::fs::read_to_string(config_path()) {
-        Ok(s) => toml::from_str(&s).unwrap_or_default(),
-        Err(_) => Config::default(),
+    load_from(&config_path())
+}
+
+/// 从指定路径加载（测试用路径注入，不碰用户真实配置）。
+/// 解析失败时把坏文件改名为 `*.bad` 留存现场，再回落默认值：
+/// 旧行为是静默丢全部设置（窗口尺寸/标签会话/收藏夹/快捷键/远程条目）。
+pub fn load_from(path: &Path) -> Config {
+    let s = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return Config::default(),
+    };
+    match toml::from_str::<Config>(&s) {
+        Ok(c) => c,
+        Err(e) => {
+            let bad = path.with_extension("toml.bad");
+            let _ = std::fs::rename(path, &bad);
+            crate::flog!("[config] 配置解析失败，已保留为 {}：{e}", bad.display());
+            Config::default()
+        }
     }
 }
 
 pub fn save(cfg: &Config) {
-    let dir = config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(s) = toml::to_string_pretty(cfg) {
-        let _ = std::fs::write(config_path(), s);
+    save_to(cfg, &config_path());
+}
+
+/// 原子写入：先写 `*.tmp` 再 rename 替换。
+/// 直接覆写会在崩溃/掉电时留下半截 toml，下次启动回落到全默认。
+pub fn save_to(cfg: &Config, path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(s) = toml::to_string_pretty(cfg) else {
+        return;
+    };
+    let tmp = path.with_extension("toml.tmp");
+    if std::fs::write(&tmp, &s).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    // Windows 上 rename 带 MOVEFILE_REPLACE_EXISTING，可覆盖已存在的目标
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_atomic_save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("wfm_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        let mut cfg = Config {
+            favorites: vec!["C:\\one".into()],
+            ..Default::default()
+        };
+        save_to(&cfg, &p);
+        assert!(p.exists(), "首次写入应生成配置文件");
+        assert!(
+            !dir.join("config.toml.tmp").exists(),
+            "临时文件必须被 rename 掉"
+        );
+        // 二次保存覆盖旧内容
+        cfg.favorites = vec!["C:\\two".into()];
+        save_to(&cfg, &p);
+        assert_eq!(load_from(&p).favorites, vec!["C:\\two"]);
+        assert_eq!(load_from(&p).schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(!dir.join("config.toml.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 损坏配置：不静默丢弃，改名 .bad 保留现场并回落默认值
+    #[test]
+    fn test_corrupt_config_preserved() {
+        let dir = std::env::temp_dir().join(format!("wfm_cfgbad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "window_w = 1000.0\nthis is not toml [[[").unwrap();
+        let cfg = load_from(&p);
+        assert_eq!(cfg.window_w, Config::default().window_w, "应回落默认值");
+        assert!(!p.exists(), "坏文件应被移走");
+        assert!(dir.join("config.toml.bad").exists(), "坏文件必须保留现场");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 模拟掉电：只剩半截文件时不得 panic，也不能把旧值错误解析成新值
+    #[test]
+    fn test_truncated_config_falls_back() {
+        let dir = std::env::temp_dir().join(format!("wfm_cfgtr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "window_w = 1200.0\n[hotk").unwrap();
+        let cfg = load_from(&p);
+        assert!(cfg.hotkeys.contains_key("delete"), "半截配置应回落默认");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn test_roundtrip() {
