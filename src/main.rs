@@ -1146,9 +1146,9 @@ fn main() {
                     continue;
                 }
                 let r = if cut {
-                    ops::move_one(src, &dst, &cancel)
+                    ops::move_one(src, &dst, &cancel).map(|_| ())
                 } else {
-                    ops::copy_recursive(src, &dst, &cancel)
+                    ops::copy_recursive(src, &dst, &cancel).map(|_| ())
                 };
                 match r {
                     Ok(_) => ok += 1,

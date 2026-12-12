@@ -323,11 +323,37 @@ pub fn clipboard_is_cut() -> bool {
 
 // ---- 复制 / 移动（自实现，带唯一名处理）----
 
+/// 复制结果：字节总数 + 跳过的重解析点（junction/符号链接）数
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CopyStats {
+    pub bytes: u64,
+    pub skipped_links: usize,
+}
+
+/// 目录属性只同步这三项（只读/系统/隐藏）：完整拷贝 ACL / 压缩位不属本工具职责
+const ATTR_COPY_MASK: u32 = 0x1 | 0x2 | 0x4; // READONLY | HIDDEN | SYSTEM
+
+fn dir_attrs(p: &Path) -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
+    let w = wide(&p.to_string_lossy());
+    let a = unsafe { GetFileAttributesW(w.as_ptr()) };
+    if a == u32::MAX { None } else { Some(a) }
+}
+
+fn set_dir_attrs(p: &Path, attrs: u32) {
+    use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+    let w = wide(&p.to_string_lossy());
+    unsafe {
+        // 属性设置失败不影响数据正确性，只丢元信息，因此不向上传播错误
+        let _ = SetFileAttributesW(w.as_ptr(), attrs);
+    }
+}
+
 pub fn copy_recursive(
     src: &Path,
     dst_root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
-) -> std::io::Result<u64> {
+) -> std::io::Result<CopyStats> {
     copy_recursive_at(src, dst_root, cancel, 0)
 }
 
@@ -338,7 +364,7 @@ fn copy_recursive_at(
     dst_root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
     depth: usize,
-) -> std::io::Result<u64> {
+) -> std::io::Result<CopyStats> {
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Relaxed) {
         return Err(std::io::Error::other("已取消"));
@@ -350,23 +376,43 @@ fn copy_recursive_at(
     if src.is_dir() && dst_root.starts_with(src) {
         return Err(std::io::Error::other("不能将文件夹复制到其自身内部"));
     }
-    let md = std::fs::metadata(src)?;
-    if md.is_dir() {
+    // 重解析点（junction / 符号链接）不跟随：
+    // 跟随会把链接目标的内容整份复制一份，指向祖先时还会递归爆栈。
+    // 交给调用方统计并提示，不当作错误。
+    let lmd = std::fs::symlink_metadata(src)?;
+    if lmd.file_type().is_symlink() {
+        return Ok(CopyStats {
+            bytes: 0,
+            skipped_links: 1,
+        });
+    }
+    if lmd.is_dir() {
         std::fs::create_dir_all(dst_root)?;
-        let mut total = 0u64;
+        let mut stats = CopyStats::default();
         // 关键：先快照再复制。read_dir 是惰性迭代器，边读边写会把刚生成的
         // dst 子目录再枚举出来，造成自吞式无限递归。
         let items: Vec<std::fs::DirEntry> = std::fs::read_dir(src)?.collect::<Result<_, _>>()?;
         for e in items {
             let d = dst_root.join(e.file_name());
-            total += copy_recursive_at(&e.path(), &d, cancel, depth + 1)?;
+            let s = copy_recursive_at(&e.path(), &d, cancel, depth + 1)?;
+            stats.bytes += s.bytes;
+            stats.skipped_links += s.skipped_links;
         }
-        Ok(total)
+        // 目录属性：create_dir_all 只会给出默认属性，隐藏/系统目录会丢
+        if let Some(a) = dir_attrs(src) {
+            set_dir_attrs(dst_root, a & ATTR_COPY_MASK);
+        }
+        Ok(stats)
     } else {
         if let Some(parent) = dst_root.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(src, dst_root)
+        // std::fs::copy 在 Windows 上走 CopyFileExW，已保留文件属性与时间戳
+        let n = std::fs::copy(src, dst_root)?;
+        Ok(CopyStats {
+            bytes: n,
+            skipped_links: 0,
+        })
     }
 }
 
@@ -380,13 +426,22 @@ pub fn move_one(
     if std::fs::rename(src, dst_root).is_ok() {
         return Ok(md.len());
     }
-    let n = copy_recursive(src, dst_root, cancel)?;
-    if md.is_dir() {
-        std::fs::remove_dir_all(src)?;
-    } else {
-        std::fs::remove_file(src)?;
+    match copy_recursive(src, dst_root, cancel) {
+        Ok(stats) => {
+            if md.is_dir() {
+                std::fs::remove_dir_all(src)?;
+            } else {
+                std::fs::remove_file(src)?;
+            }
+            Ok(stats.bytes)
+        }
+        Err(e) => {
+            // 复制半途失败：删掉已写出的残缺目标，否则用户会看到一份
+            // 内容不完整的副本，而源也仍在（双重困惑）
+            let _ = clear_target(dst_root);
+            Err(e)
+        }
     }
-    Ok(n)
 }
 
 /// 同名目标处理策略（一次选择对整批生效）
@@ -623,9 +678,64 @@ mod tests {
         std::fs::write(src.join("f.txt"), "hello").unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let dst = tmp.join("copy_of_src");
-        let n = copy_recursive(&src, &dst, &cancel).unwrap();
-        assert_eq!(n, 5);
+        let stats = copy_recursive(&src, &dst, &cancel).unwrap();
+        assert_eq!(stats.bytes, 5);
+        assert_eq!(stats.skipped_links, 0);
         assert_eq!(std::fs::read_to_string(dst.join("f.txt")).unwrap(), "hello");
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// 回归：目录的隐藏/系统属性必须被带过去
+    /// （create_dir_all 只给默认属性，隐藏目录会变成普通目录）
+    #[test]
+    fn test_copy_preserves_dir_attributes() {
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        let tmp = std::env::temp_dir().join(format!("wfm_attr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("srcdir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f.txt"), "x").unwrap();
+        set_dir_attrs(&src, FILE_ATTRIBUTE_HIDDEN);
+        assert_eq!(
+            dir_attrs(&src).unwrap() & FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_HIDDEN
+        );
+        let dst = tmp.join("copydir");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        copy_recursive(&src, &dst, &cancel).unwrap();
+        let a = dir_attrs(&dst).expect("目标目录应存在");
+        assert_eq!(
+            a & FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_HIDDEN,
+            "目录隐藏属性丢失"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 回归：junction 不得被跟随复制（跟随会整份复制目标内容，指向祖先则爆栈）
+    #[test]
+    fn test_copy_skips_junction() {
+        let tmp = std::env::temp_dir().join(format!("wfm_jn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let real = tmp.join("real");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("payload.bin"), vec![0u8; 4096]).unwrap();
+        let jn = src.join("link");
+        let st = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&jn)
+            .arg(&real)
+            .status()
+            .expect("mklink failed");
+        assert!(st.success(), "mklink 失败，无法验证 junction 跳过");
+        let dst = tmp.join("dst");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let stats = copy_recursive(&src, &dst, &cancel).unwrap();
+        assert_eq!(stats.skipped_links, 1, "junction 应被跳过并计数");
+        assert_eq!(stats.bytes, 0, "不应复制链接目标内容");
+        assert!(!dst.join("link").exists(), "跳过后不应留下空目录");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
