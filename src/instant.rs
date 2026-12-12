@@ -1,7 +1,7 @@
 //! 秒搜（Everything 式即时搜索）
 //!
-//! 后端两级（见 docs/06-秒搜功能规格.md）：
-//! 1. 自建全盘索引：NTFS 卷优先 MFT 直读（src/mft.rs，报告 §3.2；需管理员），
+//! 后端两级：
+//! 1. 自建全盘索引：NTFS 卷优先 MFT 直读（src/mft.rs；需管理员），
 //!    非 NTFS / 非提权 / 自定义目录回退 FindFirstFile 递归枚举（报告 §3.5 文件夹
 //!    索引模式）+ ReadDirectoryChangesW 增量。**不依赖任何第三方进程**（不借用
 //!    Everything IPC——独立实现是硬性要求）。
@@ -786,7 +786,7 @@ fn apply_event(root_display: &str, rel: &str, action: u32) {
             };
             if dir {
                 // frn=0：RDC 事件拿不到记录号；该目录的 CREATE 记录会在下次
-                // 启动 USN 差量中回放补齐（见 docs/08 §3.1）
+                // 启动 USN 差量中回放补齐（见 catchup_root / usn_apply）
                 let idx = push_entry(&mut inner, pidx, name, true, 0, mtime, 0);
                 let arc: Arc<str> = Arc::from(full.as_str());
                 inner.dir_paths.insert(idx, Arc::clone(&arc));
@@ -1610,7 +1610,7 @@ fn parse_notify_events(data: &[u8]) -> Vec<(String, u32)> {
 }
 
 // ============================================================
-// USN Journal 启动差量（docs/08-增量索引更新规格.md §3.3）
+// USN Journal 启动差量（用 LastUsn 断点只回放新增记录，避免全量重扇）
 // ============================================================
 
 /// USN Reason 标志位（windows-sys 0.59 未导出，自补；Microsoft docs: Change Journals）

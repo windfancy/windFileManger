@@ -5,7 +5,7 @@ edition = "2024"
 description = "windFileManger - 平铺式导航的轻量文件管理器"
 
 [dependencies]
-slint = "1.13.1"
+slint = "1.18.1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -43,7 +43,7 @@ rustls = { version = "0.23", default-features = false, features = [
 i-slint-backend-testing = { version = "1.18", features = ["internal"] }
 
 [build-dependencies]
-slint-build = "1.13.1"
+slint-build = "1.18.1"
 winresource = "0.1"
 
 [profile.release]

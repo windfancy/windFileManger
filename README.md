@@ -22,7 +22,7 @@
 ## 技术栈
 
 - Rust 2024 edition
-- Slint 1.13.1（UI）
+- Slint 1.18.1（UI）
 - serde / toml / chrono
 - windows-sys（Win32 API）
 - rustls（WebDAV / DLNA 的 HTTPS，ring 后端）

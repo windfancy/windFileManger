@@ -985,15 +985,22 @@ fn main() {
         }
     }
 
+    /// 多选门槛（默认 2 条）。debug 构建可用 WFM_BATCH_MIN 放宽到 1，供 UI 自动化
+    /// 使用（SendInput-Ctrl 无法被 winit 稳定跟踪）；release 构建忽略该环境变量。
+    fn batch_min_threshold() -> usize {
+        if cfg!(debug_assertions)
+            && let Ok(v) = std::env::var("WFM_BATCH_MIN")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            return n.min(2);
+        }
+        2
+    }
+
     /// 打开批量重命名对话框（工具栏按钮与右键菜单共用入口）。
     fn open_batch_rename(app: &AppWindow) {
         let sel = selected_paths();
-        // 集成测试辅助：WFM_BATCH_MIN=1 放宽多选门槛（UI 自动化的 SendInput-Ctrl
-        // 无法被 winit 稳定跟踪，真实键盘不受影响）；默认 2，正常使用行为不变。
-        let min_sel: usize = std::env::var("WFM_BATCH_MIN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2);
+        let min_sel = batch_min_threshold();
         if sel.len() < min_sel {
             show_error(
                 app,
@@ -1300,14 +1307,6 @@ fn main() {
     {
         let app2 = app.as_weak();
         logic.on_nav_up(move || {
-            eprintln!(
-                "[DBG] nav-up fired, cur={}",
-                st_global()
-                    .borrow()
-                    .active_tab()
-                    .current()
-                    .to_string_lossy()
-            );
             let app = app2.unwrap();
             let cur = st_global()
                 .borrow()
@@ -2692,15 +2691,11 @@ fn main() {
                 }
                 16 => {
                     // 计算哈希：多选 ≥2 → SHA-256 汇总复制；单选 → 四算法全文复制
-                    // （WFM_BATCH_MIN=1 测试开关下单文件也走批量分支，见 open_batch_rename 注释）
+                    // （debug 开关 WFM_BATCH_MIN=1 下单文件也走批量分支，见 batch_min_threshold）
                     if mode != 0 || !guard_local(&app) {
                         return;
                     }
-                    let min_files = std::env::var("WFM_BATCH_MIN")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .map(|n| n.min(2))
-                        .unwrap_or(2);
+                    let min_files = batch_min_threshold();
                     let mut files = selected_paths();
                     if files.is_empty() && !entry.is_dir {
                         files.push(PathBuf::from(entry.path.to_string()));
@@ -3029,15 +3024,15 @@ fn main() {
     // 延迟双保险：约束在首帧后不再变化，之后再强制一次
     slint::Timer::single_shot(std::time::Duration::from_millis(800), force_resizable);
 
-    // 诊断开关：WFM_DEBUG_NAVUP=1 时启动后自动触发一次 nav-up（与按钮点击同一回调链）
-    if std::env::var("WFM_DEBUG_NAVUP").is_ok() {
+    // 诊断开关（仅 debug 构建生效，release 完全忽略）：
+    // WFM_DEBUG_NAVUP=1 / WFM_DEBUG_SEARCH=<pattern> / WFM_DEBUG_MULTI=1
+    // 分别自动触发一次 nav-up / 搜索提交 / 多选切换，用于 UI 自动化验证。
+    if cfg!(debug_assertions) && std::env::var("WFM_DEBUG_NAVUP").is_ok() {
         let weak = app.as_weak();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(3));
             weak.upgrade_in_event_loop(move |w| {
-                eprintln!("[DBG] invoking nav-up");
                 w.global::<Logic>().invoke_nav_up();
-                eprintln!("[DBG] nav-up returned");
             })
             .ok();
         });
@@ -3045,7 +3040,8 @@ fn main() {
 
     // 诊断开关：WFM_DEBUG_SEARCH=<pattern> 时等待索引就绪后自动触发一次搜索提交
     // （与搜索框回车同一回调链，用于秒搜自动化验证）
-    if let Ok(pat) = std::env::var("WFM_DEBUG_SEARCH")
+    if cfg!(debug_assertions)
+        && let Ok(pat) = std::env::var("WFM_DEBUG_SEARCH")
         && !pat.trim().is_empty()
     {
         let weak = app.as_weak();
@@ -3058,19 +3054,18 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
             weak.upgrade_in_event_loop(move |w| {
-                eprintln!("[DBG] invoking search-commit: {pat}");
                 w.global::<Logic>()
                     .invoke_search_commit(pat.as_str().into());
-                eprintln!("[DBG] search-commit returned");
             })
             .ok();
         });
     }
 
     // 诊断开关：WFM_DEBUG_MULTI=1 时启动 2s 后自动进入多选模式（自动化截图验证用）
-    if std::env::var("WFM_DEBUG_MULTI")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+    if cfg!(debug_assertions)
+        && std::env::var("WFM_DEBUG_MULTI")
+            .map(|v| v == "1")
+            .unwrap_or(false)
     {
         let weak = app.as_weak();
         std::thread::spawn(move || {
@@ -3106,7 +3101,8 @@ fn main() {
     }
     config::save(&cfg_final);
     // 退出时落盘搜索索引：持久化本次会话 RDC 积累的变更（强杀进程不执行，
-    // 缺口由下次启动的 USN 差量补齐——见 docs/08-增量索引更新规格.md §3.5）
+    // 缺口由下次启动的 USN 差量补齐：journal 可能已被系统回收重置（重分区、
+    // 强杀进程不执行本段），那时 catchup_root 会回退为全量重扇。
     instant::save_index();
 }
 
