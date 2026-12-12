@@ -16,6 +16,7 @@ export struct EntryData {
     category: int,
     hidden: bool,
     selected: bool,
+    focused: bool,      // 键盘导航的当前行（与 selected 独立）
 }
 
 export struct TabData {
@@ -150,6 +151,9 @@ export global Logic {
     // 多选批量解压（作用于当前选中集合）
     callback batch-extract();
     in-out property <string> current-path;
+    // 键盘导航：目标行（滚动到可见）与滚动序号（自增触发一次滚动）
+    in-out property <int> scroll-row: -1;
+    in-out property <int> scroll-seq: 0;
     in-out property <int> sort-by;       // 0名称 1大小 2类型 3修改时间
     in-out property <bool> sort-asc;
     in-out property <int> status-count;
@@ -319,6 +323,13 @@ component EntryRow inherits Rectangle {
     height: 30px;
     width: 100%;
     background: entry.selected ? Theme.selected : (t.has-hover ? Theme.hover-row : transparent);
+    // 键盘当前行：左侧强调竖条（与选中态叠加）
+    if (entry.focused) : Rectangle {
+        x: 0px;
+        width: 3px;
+        height: parent.height;
+        background: Theme.accent;
+    }
 
     t := TouchArea {
         pointer-event(pe) => {
@@ -1130,6 +1141,14 @@ export component AppWindow inherits Window {
                         y: 28px;
                         width: 100%;
                         height: parent.height - 28px;
+                        // 键盘导航滚动：scroll-seq 自增一次就把目标行滚到中部。
+                        // 用序号而不是直接绑定 viewport-y，否则会抢掉鼠标滚轮。
+                        property <int> kbd-seq: Logic.scroll-seq;
+                        changed kbd-seq => {
+                            if (Logic.scroll-row >= 0) {
+                                self.content-y = Math.max(0px, Logic.scroll-row * 30px - self.height / 2 + 15px);
+                            }
+                        }
                         for e in Logic.entries: EntryRow {
                             entry: e;
                             multi: Logic.multi-mode;

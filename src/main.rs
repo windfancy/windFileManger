@@ -88,6 +88,9 @@ struct AppState {
     search_gen: u64,
     /// 预览代次：每次发起预览自增，飞行中的旧预览回来时直接丢弃
     preview_gen: u64,
+    /// 键盘导航当前行 / 范围选锚点（仅普通列表与搜索结果视图）
+    active_row: Option<usize>,
+    anchor_row: Option<usize>,
     cfg: config::Config,
     /// 目录大小缓存（统计线程写，UI 线程读）
     sizes: Arc<Mutex<HashMap<String, i64>>>,
@@ -352,6 +355,7 @@ fn push_hits_to_ui(weak: slint::Weak<AppWindow>, hits: Vec<instant::Hit>, sgen: 
                     category,
                     hidden: false,
                     selected: false,
+                    focused: false,
                 }
             })
             .collect();
@@ -578,6 +582,8 @@ fn main() {
         load_gen: 0,
         search_gen: 0,
         preview_gen: 0,
+        active_row: None,
+        anchor_row: None,
         cfg,
         sizes: Arc::new(Mutex::new(HashMap::new())),
         bytes: HashMap::new(),
@@ -648,6 +654,7 @@ fn main() {
             category: r.category,
             hidden: r.hidden,
             selected: false,
+            focused: false,
         }
     }
 
@@ -987,6 +994,9 @@ fn main() {
             let stl = st_global();
             let mut s = stl.borrow_mut();
             s.search = None;
+            // 换目录后键盘当前行失效（旧下标指向旧列表）
+            s.active_row = None;
+            s.anchor_row = None;
             let t = s.active_tab_mut();
             t.history.truncate(t.hpos + 1);
             t.history.push(path.clone());
@@ -1012,6 +1022,163 @@ fn main() {
                 .filter(|e| e.selected)
                 .map(|e| PathBuf::from(e.path.to_string()))
                 .collect()
+        }
+    }
+
+    /// 当前视图行数 + 是否搜索视图
+    fn active_view_len() -> (bool, usize) {
+        let stl = st_global();
+        let s = stl.borrow();
+        if s.active_tab().search_active {
+            (true, s.search_model.row_count())
+        } else {
+            (false, s.entries.len())
+        }
+    }
+
+    /// 读取当前视图所有行（搜索视图从模型取，与 s.entries 无关）
+    fn active_rows() -> Vec<EntryData> {
+        let stl = st_global();
+        let s = stl.borrow();
+        if s.active_tab().search_active {
+            let m = &s.search_model;
+            (0..m.row_count()).filter_map(|i| m.row_data(i)).collect()
+        } else {
+            s.entries.clone()
+        }
+    }
+
+    /// 把修改后的行写回当前视图（只重写模型，不重建目录列表）
+    fn store_rows(is_search: bool, rows: Vec<EntryData>) {
+        let stl = st_global();
+        let mut s = stl.borrow_mut();
+        if is_search {
+            s.search_model.set_vec(rows);
+        } else {
+            s.entries = rows.clone();
+            s.entries_model.set_vec(rows);
+        }
+    }
+
+    /// 键盘导航：设置当前行（focused）+ 选中态；`extend` = Shift 范围选
+    fn kbd_set_active(app: &AppWindow, idx: Option<usize>, extend: bool) {
+        let (is_search, len) = active_view_len();
+        if len == 0 {
+            return;
+        }
+        let idx = idx.unwrap_or(0).min(len - 1);
+        let anchor = {
+            let stl = st_global();
+            let s = stl.borrow();
+            s.anchor_row.unwrap_or(idx).min(len - 1)
+        };
+        let multi_existing = app.global::<Logic>().get_multi_mode();
+        let mut rows = active_rows();
+        // Shift 范围选：锚点到当前行；否则只选当前行
+        // （多选模式下的 Ctrl 点击语义不变，这里不覆盖已有勾选集）
+        for (i, e) in rows.iter_mut().enumerate() {
+            e.focused = i == idx;
+            if extend {
+                e.selected = i >= anchor.min(idx) && i <= anchor.max(idx);
+            } else if !multi_existing {
+                e.selected = i == idx;
+            }
+        }
+        {
+            let stl = st_global();
+            let mut s = stl.borrow_mut();
+            s.active_row = Some(idx);
+            if !extend {
+                s.anchor_row = Some(idx);
+            }
+        }
+        store_rows(is_search, rows);
+        // 状态栏与预览跟随当前行
+        let sel_rows = active_rows();
+        let chosen = sel_rows.get(idx).cloned();
+        {
+            let stl = st_global();
+            let s = stl.borrow();
+            let sel = sel_rows.iter().filter(|e| e.selected).count();
+            let l = app.global::<Logic>();
+            l.set_status_selected(sel as i32);
+            l.set_status_size(status_size_str(&s.entries, &s.sizes, &s.bytes));
+            l.set_scroll_row(idx as i32);
+            l.set_scroll_seq(l.get_scroll_seq() + 1);
+        }
+        if let Some(e) = chosen {
+            update_preview(app, &e);
+        }
+    }
+
+    /// 键盘导航：相对移动（delta）或绝对跳转（absolute）
+    fn kbd_move(app: &AppWindow, delta: i64, extend: bool, absolute: Option<usize>) {
+        let (_, len) = active_view_len();
+        if len == 0 {
+            return;
+        }
+        let cur = st_global().borrow().active_row;
+        let target = match absolute {
+            Some(i) => Some(i.min(len - 1)),
+            None => {
+                let base = cur.unwrap_or(if delta > 0 { usize::MAX } else { 0 });
+                let next = if base == usize::MAX {
+                    0
+                } else {
+                    base.saturating_add_signed(delta as isize)
+                };
+                Some(next.min(len - 1))
+            }
+        };
+        kbd_set_active(app, target, extend);
+    }
+
+    /// 键盘导航：Enter 打开当前行
+    fn kbd_open_active(app: &AppWindow) {
+        let Some(idx) = st_global().borrow().active_row else {
+            return;
+        };
+        let rows = active_rows();
+        let Some(e) = rows.get(idx).cloned() else {
+            return;
+        };
+        open_entry(app, &e);
+    }
+
+    /// 键盘导航：空格切换当前行选中
+    fn kbd_toggle_active(app: &AppWindow) {
+        let Some(idx) = st_global().borrow().active_row else {
+            return;
+        };
+        let (is_search, len) = active_view_len();
+        if idx >= len {
+            return;
+        }
+        let mut rows = active_rows();
+        rows[idx].selected = !rows[idx].selected;
+        store_rows(is_search, rows.clone());
+        {
+            let stl = st_global();
+            let s = stl.borrow();
+            let sel = rows.iter().filter(|e| e.selected).count();
+            let l = app.global::<Logic>();
+            l.set_status_selected(sel as i32);
+            l.set_status_size(status_size_str(&s.entries, &s.sizes, &s.bytes));
+        }
+    }
+
+    /// 打开一个条目（目录→导航；文件→系统默认程序）
+    fn open_entry(app: &AppWindow, e: &EntryData) {
+        let p = PathBuf::from(e.path.to_string());
+        if e.is_dir {
+            navigate(app, p);
+            return;
+        }
+        let ps = e.path.to_string();
+        if remote::is_remote(&ps) && !ps.starts_with("\\\\") {
+            show_error(app, "远程文件暂不支持打开，请先在客户端下载".into());
+        } else {
+            open_with_system(app, p);
         }
     }
 
@@ -2209,6 +2376,7 @@ fn main() {
                                             category: cat,
                                             hidden: false,
                                             selected: false,
+                                            focused: false,
                                         }
                                     })
                                     .collect();
@@ -2369,6 +2537,45 @@ fn main() {
                     l.invoke_multi_toggle();
                 }
                 return;
+            }
+            // 键盘列表导航（不可改绑：方向键/Enter/空格属于通用交互）
+            // normalize_key 会把 Shift+Down 规范成 "Shift+down"，两形都接受
+            let lower = key.to_ascii_lowercase();
+            match lower.as_str() {
+                "down" | "shift+down" => {
+                    kbd_move(&app, 1, lower.starts_with("shift+"), None);
+                    return;
+                }
+                "up" | "shift+up" => {
+                    kbd_move(&app, -1, lower.starts_with("shift+"), None);
+                    return;
+                }
+                "home" => {
+                    kbd_move(&app, 0, false, Some(0));
+                    return;
+                }
+                "end" => {
+                    let (_, len) = active_view_len();
+                    kbd_move(&app, 0, false, Some(len.saturating_sub(1)));
+                    return;
+                }
+                "pageup" => {
+                    kbd_move(&app, -10, false, None);
+                    return;
+                }
+                "pagedown" => {
+                    kbd_move(&app, 10, false, None);
+                    return;
+                }
+                "return" => {
+                    kbd_open_active(&app);
+                    return;
+                }
+                " " | "space" => {
+                    kbd_toggle_active(&app);
+                    return;
+                }
+                _ => {}
             }
             let action = {
                 let stl = st_global();
@@ -3415,6 +3622,7 @@ mod size_and_sort_tests {
             category: 0,
             hidden: false,
             selected: true,
+            focused: false,
         }
     }
 
