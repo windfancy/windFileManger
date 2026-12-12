@@ -648,6 +648,33 @@ fn main() {
         }
     }
 
+    /// 路径输入规范化：去空白；`D:` → `D:\`（否则 `is_dir` 恒假）；
+    /// 其余（含 UNC / ftp:// / dlna://）按原样交给导航层。
+    fn navigate_to_input(app: &AppWindow, raw: &str) {
+        let p = normalize_path_input(raw);
+        if p.is_empty() {
+            return;
+        }
+        if remote::is_remote(&p) || Path::new(&p).is_dir() {
+            navigate(app, PathBuf::from(p));
+        } else {
+            show_error(app, format!("路径不存在或不是目录：{p}"));
+        }
+    }
+
+    /// 打开路径对话框（mode 4），预填当前标签路径
+    fn open_path_dialog(app: &AppWindow) {
+        let cur = st_global()
+            .borrow()
+            .active_tab()
+            .current()
+            .to_string_lossy()
+            .into_owned();
+        let l = app.global::<Logic>();
+        l.set_dialog_input(cur.into());
+        l.set_dialog_mode(4);
+    }
+
     fn rebuild_grid(st: &RefCell<AppState>) {
         let grid: Vec<GridRow> = st
             .borrow()
@@ -1432,25 +1459,6 @@ fn main() {
             navigate(&app2.unwrap(), PathBuf::from(c.path.to_string()));
         });
     }
-    {
-        let app2 = app.as_weak();
-        logic.on_path_commit(move |p| {
-            let app = app2.unwrap();
-            app.global::<Logic>().set_dialog_mode(0);
-            let raw = p.trim().to_string();
-            // 盘符根补反斜杠；远程地址按原样交给协议层
-            let raw = if raw.len() == 2 && raw.as_bytes()[1] == b':' {
-                format!("{raw}\\")
-            } else {
-                raw
-            };
-            if remote::is_remote(&raw) || Path::new(&raw).is_dir() {
-                navigate(&app, PathBuf::from(raw));
-            } else {
-                show_error(&app, "路径不存在或不是目录".to_string());
-            }
-        });
-    }
 
     // 侧边栏 / 标签
     {
@@ -1864,6 +1872,11 @@ fn main() {
 
     // 文件操作（远程目录守卫）
     {
+        // 打开路径输入框（Ctrl+L）：模式 4 的对话框，预填当前路径
+        let app2 = app.as_weak();
+        logic.on_edit_path(move || open_path_dialog(&app2.unwrap()));
+    }
+    {
         let app2 = app.as_weak();
         logic.on_delete_selected(move || {
             let app = app2.unwrap();
@@ -2000,12 +2013,8 @@ fn main() {
                     });
                 }
                 4 => {
-                    let path = PathBuf::from(&name);
-                    if path.is_dir() {
-                        navigate(&app, path);
-                    } else {
-                        show_error(&app, "路径不存在或不是目录".to_string());
-                    }
+                    // 路径跳转：与 Ctrl+L（edit-path）同一条链路
+                    navigate_to_input(&app, &name);
                 }
                 _ => {}
             }
@@ -2397,6 +2406,7 @@ fn main() {
                 Some("forward") => l.invoke_nav_forward(),
                 Some("parent") => l.invoke_nav_up(),
                 Some("refresh") => l.invoke_refresh(),
+                Some("edit-path") => l.invoke_edit_path(),
                 // focus-search 由 slint 端特判（直接聚焦 LineEdit），不经过此处
                 _ => {}
             }
@@ -3231,6 +3241,20 @@ fn main() {
 }
 
 /// UI 侧排序（EntryData 版，规则与 fs::sort_entries 一致）
+/// 路径输入规范化：去空白与包裹引号（Explorer 复制路径自带引号）；`D:` → `D:\`。
+fn normalize_path_input(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(s);
+    let s = s.trim();
+    if s.len() == 2 && s.as_bytes()[1] == b':' {
+        return format!("{s}\\");
+    }
+    s.to_string()
+}
+
 /// 选中项合计的字节数（全部用 u64/i64 真值）
 fn selected_size_total(
     entries: &[EntryData],
@@ -3367,6 +3391,17 @@ mod size_and_sort_tests {
             hidden: false,
             selected: true,
         }
+    }
+
+    /// 路径输入规范化：去空白与包裹引号（Explorer 复制路径自带引号）；`D:` → `D:\`。
+    #[test]
+    fn test_normalize_path_input() {
+        assert_eq!(normalize_path_input("  D:  "), "D:\\");
+        assert_eq!(normalize_path_input("D:\\work"), "D:\\work");
+        assert_eq!(normalize_path_input("\"D:\\a b\""), "D:\\a b");
+        assert_eq!(normalize_path_input("\\nas\\media"), "\\nas\\media");
+        assert_eq!(normalize_path_input("ftp://x/y"), "ftp://x/y");
+        assert_eq!(normalize_path_input("   "), "");
     }
 
     /// 回归：合计不得经 f32 中转。f32 尾数 24 位，16777216 以上整数即失真：

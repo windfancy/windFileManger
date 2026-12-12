@@ -81,6 +81,7 @@ pub fn default_hotkeys() -> HashMap<String, String> {
         ("refresh", "F5"),
         ("multi-mode", "Ctrl+M"),
         ("focus-search", "Ctrl+F"),
+        ("edit-path", "Ctrl+L"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -101,6 +102,7 @@ pub const HOTKEY_ACTIONS: &[(&str, &str)] = &[
     ("parent", "上级目录"),
     ("refresh", "刷新"),
     ("focus-search", "聚焦搜索框"),
+    ("edit-path", "编辑路径"),
 ];
 
 /// 默认后缀筛选类型（与 ExtFilter 顺序对应工具栏下拉序号）
