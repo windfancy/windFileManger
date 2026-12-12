@@ -86,6 +86,8 @@ struct AppState {
     load_gen: u64,
     /// 搜索代次：启动搜索/切标签/取消时自增，使飞行中的结果作废（防跨标签串扰）
     search_gen: u64,
+    /// 预览代次：每次发起预览自增，飞行中的旧预览回来时直接丢弃
+    preview_gen: u64,
     cfg: config::Config,
     /// 目录大小缓存（统计线程写，UI 线程读）
     sizes: Arc<Mutex<HashMap<String, i64>>>,
@@ -575,6 +577,7 @@ fn main() {
         search: None,
         load_gen: 0,
         search_gen: 0,
+        preview_gen: 0,
         cfg,
         sizes: Arc::new(Mutex::new(HashMap::new())),
         bytes: HashMap::new(),
@@ -1315,6 +1318,8 @@ fn main() {
     }
 
     /// 预览更新（IO 在后台线程）
+    /// 代次机制：每次发起自增 gen，旧任务回来时 gen 已过期则丢弃，
+    /// 避免方向键扫过图片目录时线程堆积与“旧图盖新图”。
     fn update_preview(app: &AppWindow, e: &EntryData) {
         if !app.global::<Logic>().get_preview_open() {
             return;
@@ -1323,6 +1328,12 @@ fn main() {
         let is_dir = e.is_dir;
         let category = e.category;
         let name = e.name.to_string();
+        let pgen = {
+            let stl = st_global();
+            let mut s = stl.borrow_mut();
+            s.preview_gen += 1;
+            s.preview_gen
+        };
         let weak = app.as_weak();
         std::thread::spawn(move || {
             // 真实字节数在后台线程 stat，不依赖 UI 侧字段
@@ -1350,12 +1361,20 @@ fn main() {
             let kind = d.kind;
             let text = d.text;
             let _ = weak.upgrade_in_event_loop(move |w| {
+                {
+                    let stl = st_global();
+                    let s = stl.borrow();
+                    if s.preview_gen != pgen {
+                        return; // 已切到别的条目，丢弃过期预览
+                    }
+                }
                 let l = w.global::<Logic>();
                 l.set_preview_kind(kind);
                 l.set_preview_text(text.into());
                 l.set_preview_meta(meta.into());
                 if kind == 2 {
                     // slint::Image 非 Send，只能在 UI 线程加载
+                    // （超大像素的图已在 preview::load 里被拦下，不会走到这）
                     if let Ok(img) = slint::Image::load_from_path(std::path::Path::new(&path)) {
                         l.set_preview_image(img);
                     } else {
