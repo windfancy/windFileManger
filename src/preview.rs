@@ -13,18 +13,31 @@ pub struct PreviewData {
 pub fn load(path: &str, is_dir: bool, size: i64, mtime: i64, category: i32) -> PreviewData {
     let _ = (size, mtime);
     if is_dir {
-        return PreviewData { kind: 0, text: String::new() };
+        return PreviewData {
+            kind: 0,
+            text: String::new(),
+        };
     }
     let p = Path::new(path);
     let Ok(md) = std::fs::metadata(p) else {
-        return PreviewData { kind: 0, text: String::new() };
+        return PreviewData {
+            kind: 0,
+            text: String::new(),
+        };
     };
     let len = md.len();
     if category == crate::fs::CAT_IMAGE && len > 0 && len <= MAX_IMAGE_BYTES {
         // 图片由 UI 线程用 slint::Image::load_from_path 加载（Image 非 Send）
-        return PreviewData { kind: 2, text: String::new() };
+        return PreviewData {
+            kind: 2,
+            text: String::new(),
+        };
     }
-    if matches!(category, crate::fs::CAT_NOTE | crate::fs::CAT_CODE | crate::fs::CAT_CONFIG) && len > 0 {
+    if matches!(
+        category,
+        crate::fs::CAT_NOTE | crate::fs::CAT_CODE | crate::fs::CAT_CONFIG
+    ) && len > 0
+    {
         // 文本类（note/code/config）按文本预览
         if let Ok(bytes) = std::fs::read(p) {
             let mut slice = &bytes[..bytes.len().min(TEXT_PREVIEW_BYTES)];
@@ -39,7 +52,10 @@ pub fn load(path: &str, is_dir: bool, size: i64, mtime: i64, category: i32) -> P
             return PreviewData { kind: 1, text };
         }
     }
-    PreviewData { kind: 0, text: String::new() }
+    PreviewData {
+        kind: 0,
+        text: String::new(),
+    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! 设置持久化：%LOCALAPPDATA%\windFileManger\config.toml
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
 
 /// 远程访问条目：kind = smb / ftp / webdav / dlna
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -106,12 +106,30 @@ pub const HOTKEY_ACTIONS: &[(&str, &str)] = &[
 /// 默认后缀筛选类型（与 ExtFilter 顺序对应工具栏下拉序号）
 pub fn default_ext_filters() -> Vec<ExtFilter> {
     vec![
-        ExtFilter { label: "全部".into(), exts: String::new() },
-        ExtFilter { label: "txt".into(), exts: "txt".into() },
-        ExtFilter { label: "md".into(), exts: "md".into() },
-        ExtFilter { label: "pdf".into(), exts: "pdf".into() },
-        ExtFilter { label: "图片".into(), exts: "jpg;jpeg;png;gif;webp;bmp;svg".into() },
-        ExtFilter { label: "视频".into(), exts: "mp4;mkv;avi;mov;flv;wmv;webm".into() },
+        ExtFilter {
+            label: "全部".into(),
+            exts: String::new(),
+        },
+        ExtFilter {
+            label: "txt".into(),
+            exts: "txt".into(),
+        },
+        ExtFilter {
+            label: "md".into(),
+            exts: "md".into(),
+        },
+        ExtFilter {
+            label: "pdf".into(),
+            exts: "pdf".into(),
+        },
+        ExtFilter {
+            label: "图片".into(),
+            exts: "jpg;jpeg;png;gif;webp;bmp;svg".into(),
+        },
+        ExtFilter {
+            label: "视频".into(),
+            exts: "mp4;mkv;avi;mov;flv;wmv;webm".into(),
+        },
     ]
 }
 
@@ -159,7 +177,9 @@ impl Config {
 /// 远程路径前缀判断（与 remote::is_remote 语义一致，此处独立实现避免模块耦合）
 pub fn is_remote_path(p: &str) -> bool {
     p.starts_with("\\\\")
-        || ["ftp://", "http://", "https://", "dlna://"].iter().any(|s| p.starts_with(s))
+        || ["ftp://", "http://", "https://", "dlna://"]
+            .iter()
+            .any(|s| p.starts_with(s))
 }
 
 impl RemoteItem {
@@ -168,7 +188,8 @@ impl RemoteItem {
     pub fn infer(url: &str) -> Option<(String, String)> {
         let u = url.trim();
         if u.starts_with("\\\\") {
-            let name = u.trim_start_matches('\\')
+            let name = u
+                .trim_start_matches('\\')
                 .split(['\\', '/'])
                 .nth(1)
                 .filter(|s| !s.is_empty())
@@ -191,11 +212,16 @@ impl RemoteItem {
 /// host[:port][/path] → host[:port]
 fn host_of(rest: &str) -> String {
     let hostport = rest.split(['/', '?']).next().unwrap_or(rest);
-    if hostport.is_empty() { "远程".into() } else { hostport.to_string() }
+    if hostport.is_empty() {
+        "远程".into()
+    } else {
+        hostport.to_string()
+    }
 }
 
 pub fn config_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    let base = std::env::var("LOCALAPPDATA")
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
     PathBuf::from(base).join("windFileManger")
 }
 
@@ -234,8 +260,13 @@ mod tests {
             active_tab: 1,
             admin_prompt: false,
             theme: 1,
-            hotkeys: [("delete".to_string(), "F9".to_string())].into_iter().collect(),
-            ext_filters: vec![ExtFilter { label: "源码".into(), exts: "rs;toml".into() }],
+            hotkeys: [("delete".to_string(), "F9".to_string())]
+                .into_iter()
+                .collect(),
+            ext_filters: vec![ExtFilter {
+                label: "源码".into(),
+                exts: "rs;toml".into(),
+            }],
             ..Default::default()
         };
         let s = toml::to_string_pretty(&cfg).unwrap();
@@ -252,13 +283,19 @@ mod tests {
         assert_eq!(back.theme, 1);
         assert_eq!(back.hotkeys.get("delete").map(String::as_str), Some("F9"));
         assert_eq!(back.ext_filters.len(), 1);
-        assert_eq!(back.ext_filters[0].to_query().as_deref(), Some("ext:rs;toml"));
+        assert_eq!(
+            back.ext_filters[0].to_query().as_deref(),
+            Some("ext:rs;toml")
+        );
     }
 
     #[test]
     fn test_ext_filter_all() {
         // 「全部」项 exts 为空 → to_query 返回 None（不加 ext 子句）
-        let f = ExtFilter { label: "全部".into(), exts: String::new() };
+        let f = ExtFilter {
+            label: "全部".into(),
+            exts: String::new(),
+        };
         assert!(f.to_query().is_none());
     }
 
@@ -267,10 +304,7 @@ mod tests {
         let cfg = Config::default();
         // 默认快捷键齐全且与动作表对齐
         for (name, _) in HOTKEY_ACTIONS {
-            assert!(
-                cfg.hotkeys.contains_key(*name),
-                "默认快捷键缺少动作 {name}"
-            );
+            assert!(cfg.hotkeys.contains_key(*name), "默认快捷键缺少动作 {name}");
         }
         // 默认后缀筛选 = 六项且首项为「全部」
         assert_eq!(cfg.ext_filters.len(), 6);
@@ -295,7 +329,10 @@ mod tests {
         assert_eq!(dirs, vec!["C:\\"]);
         assert_eq!(active, 0);
         // 全部失效 → None
-        let cfg2 = Config { last_tabs: vec!["C:\\nonexistent_dir_xyz".into()], ..Default::default() };
+        let cfg2 = Config {
+            last_tabs: vec!["C:\\nonexistent_dir_xyz".into()],
+            ..Default::default()
+        };
         assert!(cfg2.restored_tabs().is_none());
         // 空配置 → None
         assert!(Config::default().restored_tabs().is_none());

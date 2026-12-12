@@ -88,9 +88,16 @@ enum DateSpec {
 
 enum TermKind {
     /// 文件名匹配（已折叠；wild = 含通配符按整名 fnmatch）
-    Name { pat: Vec<char>, wild: bool },
+    Name {
+        pat: Vec<char>,
+        wild: bool,
+    },
     /// 路径匹配（文件=父目录路径；pat 含 '\\' 时补全路径再试）
-    Path { pat: Vec<char>, wild: bool, spans: bool },
+    Path {
+        pat: Vec<char>,
+        wild: bool,
+        spans: bool,
+    },
     Exts(Vec<Vec<char>>),
     Size(SizeSpec),
     Date(DateSpec),
@@ -132,7 +139,9 @@ fn has_wild(s: &str) -> bool {
 }
 
 fn parse_size_val(v: &str) -> Option<u64> {
-    let num: &str = v.split(|c: char| !(c.is_ascii_digit() || c == '.')).next()?;
+    let num: &str = v
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
     if num.is_empty() {
         return None;
     }
@@ -149,7 +158,13 @@ fn parse_size_val(v: &str) -> Option<u64> {
 }
 
 fn split_op(v: &str) -> (u8, &str) {
-    for (p, op) in [(">=", CMP_GE), ("<=", CMP_LE), (">", CMP_GT), ("<", CMP_LT), ("=", CMP_EQ)] {
+    for (p, op) in [
+        (">=", CMP_GE),
+        ("<=", CMP_LE),
+        (">", CMP_GT),
+        ("<", CMP_LT),
+        ("=", CMP_EQ),
+    ] {
         if let Some(rest) = v.strip_prefix(p) {
             return (op, rest);
         }
@@ -299,7 +314,10 @@ fn parse_token(tok: &str) -> Option<Term> {
         match parse_size(v) {
             Some(s) => TermKind::Size(s),
             // 非法值回退字面量
-            None => TermKind::Name { pat: fold_str(rest2), wild: has_wild(rest2) },
+            None => TermKind::Name {
+                pat: fold_str(rest2),
+                wild: has_wild(rest2),
+            },
         }
     } else if let Some(v) = rest2
         .strip_prefix("dm:")
@@ -307,14 +325,21 @@ fn parse_token(tok: &str) -> Option<Term> {
     {
         match parse_date(v) {
             Some(d) => TermKind::Date(d),
-            None => TermKind::Name { pat: fold_str(rest2), wild: has_wild(rest2) },
+            None => TermKind::Name {
+                pat: fold_str(rest2),
+                wild: has_wild(rest2),
+            },
         }
     } else if rest2 == "file:" || rest2 == "files:" {
         TermKind::Scope(true)
     } else if rest2 == "folder:" || rest2 == "folders:" {
         TermKind::Scope(false)
     } else if let Some(v) = rest2.strip_prefix("path:") {
-        TermKind::Path { wild: has_wild(v), spans: v.contains('\\'), pat: fold_str(v) }
+        TermKind::Path {
+            wild: has_wild(v),
+            spans: v.contains('\\'),
+            pat: fold_str(v),
+        }
     } else if let Some(v) = rest2.strip_prefix("startwith:") {
         let mut pat = fold_str(v);
         pat.push('*');
@@ -324,7 +349,10 @@ fn parse_token(tok: &str) -> Option<Term> {
         pat.extend(fold_str(v));
         TermKind::Name { wild: true, pat }
     } else {
-        TermKind::Name { pat: fold_str(rest2), wild: has_wild(rest2) }
+        TermKind::Name {
+            pat: fold_str(rest2),
+            wild: has_wild(rest2),
+        }
     };
     Some(Term { neg, kind })
 }
@@ -425,7 +453,14 @@ fn ext_of_folded(name_f: &[char]) -> Option<&[char]> {
 impl Query {
     /// 评价一条索引记录。name_f：折叠后的名字；
     /// path_f：path: 词使用的路径（文件=父目录路径，目录=自身全路径），已折叠。
-    fn eval(&self, name_f: &[char], path_f: Option<&[char]>, dir: bool, size: u64, mtime: i64) -> bool {
+    fn eval(
+        &self,
+        name_f: &[char],
+        path_f: Option<&[char]>,
+        dir: bool,
+        size: u64,
+        mtime: i64,
+    ) -> bool {
         'alts: for alt in &self.alts {
             for t in alt {
                 let m = match &t.kind {
@@ -549,7 +584,15 @@ fn now_secs() -> i64 {
 
 /// 插入条目（头插兄弟链）。idx 由 entries 长度决定。
 /// 目录且 frn≠0 时同步登记 frn_dir（USN 差量父定位）。
-fn push_entry(inner: &mut Inner, parent: u32, name: String, dir: bool, size: u64, mtime: i64, frn: u64) -> u32 {
+fn push_entry(
+    inner: &mut Inner,
+    parent: u32,
+    name: String,
+    dir: bool,
+    size: u64,
+    mtime: i64,
+    frn: u64,
+) -> u32 {
     let idx = inner.entries.len() as u32;
     let sib = inner.first_child.get(&parent).copied().unwrap_or(NO_IDX);
     inner.first_child.insert(parent, idx);
@@ -577,7 +620,10 @@ fn add_root(root_display: &str) -> u32 {
     inner.dir_paths.insert(idx, Arc::clone(&arc));
     inner.path_idx.insert(arc, idx);
     drop(inner);
-    roots_list().lock().unwrap().push((idx, root_display.to_string()));
+    roots_list()
+        .lock()
+        .unwrap()
+        .push((idx, root_display.to_string()));
     idx
 }
 
@@ -713,7 +759,9 @@ fn find_child(inner: &Inner, parent: u32, name: &str) -> Option<u32> {
 /// （RENAME 从简：OLD 删 + NEW 增；目录改名即子树重枚举）
 fn apply_event(root_display: &str, rel: &str, action: u32) {
     let full = join_path(root_display, rel);
-    let Some(parent_path) = parent_of(&full) else { return };
+    let Some(parent_path) = parent_of(&full) else {
+        return;
+    };
     let name = base_name(&full).to_string();
     match action {
         1 | 5 => {
@@ -733,7 +781,9 @@ fn apply_event(root_display: &str, rel: &str, action: u32) {
                 }
             };
             let mut inner = index_rw().write().unwrap();
-            let Some(&pidx) = inner.path_idx.get(parent_path) else { return };
+            let Some(&pidx) = inner.path_idx.get(parent_path) else {
+                return;
+            };
             if dir {
                 // frn=0：RDC 事件拿不到记录号；该目录的 CREATE 记录会在下次
                 // 启动 USN 差量中回放补齐（见 docs/08 §3.1）
@@ -759,7 +809,9 @@ fn apply_event(root_display: &str, rel: &str, action: u32) {
             // MODIFIED（SIZE 变化）：补 stat
             let idx = {
                 let inner = index_rw().read().unwrap();
-                let Some(&pidx) = inner.path_idx.get(parent_path) else { return };
+                let Some(&pidx) = inner.path_idx.get(parent_path) else {
+                    return;
+                };
                 match find_child(&inner, pidx, &name) {
                     Some(i) if !inner.entries[i as usize].dir => i,
                     _ => return,
@@ -826,7 +878,11 @@ pub fn flog_write(msg: &str) {
     {
         let _ = std::fs::remove_file(&log);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+    {
         use std::io::Write as _;
         let _ = writeln!(f, "[{ts}] {msg}");
     }
@@ -851,7 +907,9 @@ pub fn save_index() {
     if diagnostic_env() {
         return;
     }
-    let Some(path) = index_file_path() else { return };
+    let Some(path) = index_file_path() else {
+        return;
+    };
     save_index_to(&path);
 }
 
@@ -923,7 +981,11 @@ fn write_snapshot(path: &std::path::Path, roots: &[(u32, String)]) -> std::io::R
     }
     w.write_all(&(live.len() as u32).to_le_bytes())?;
     for e in &live {
-        let p = if e.parent == NO_IDX { NO_IDX } else { map[&e.parent] };
+        let p = if e.parent == NO_IDX {
+            NO_IDX
+        } else {
+            map[&e.parent]
+        };
         w.write_all(&p.to_le_bytes())?;
         w.write_all(&[e.dir as u8])?;
         w.write_all(&e.size.to_le_bytes())?;
@@ -1006,7 +1068,9 @@ fn load_inner_from(path: &std::path::Path, expected_roots: &[String]) -> Option<
         if pos + nlen + 4 + 16 > data.len() {
             return None;
         }
-        let p = std::str::from_utf8(&data[pos..pos + nlen]).ok()?.to_string();
+        let p = std::str::from_utf8(&data[pos..pos + nlen])
+            .ok()?
+            .to_string();
         pos += nlen;
         let serial = rd32(pos)?;
         pos += 4;
@@ -1053,7 +1117,9 @@ fn load_inner_from(path: &std::path::Path, expected_roots: &[String]) -> Option<
         if pos + nlen > data.len() {
             return None;
         }
-        let name = std::str::from_utf8(&data[pos..pos + nlen]).ok()?.to_string();
+        let name = std::str::from_utf8(&data[pos..pos + nlen])
+            .ok()?
+            .to_string();
         pos += nlen;
         // 目录条目追加 frn（v3 新增）
         let frn = if dir {
@@ -1151,10 +1217,7 @@ fn load_inner_from(path: &std::path::Path, expected_roots: &[String]) -> Option<
         .copied()
         .zip(saved_roots.into_iter().map(|(p, _)| p))
         .collect();
-    let usn_map: HashMap<u32, (u64, u64)> = root_idxs
-        .into_iter()
-        .zip(saved_usn)
-        .collect();
+    let usn_map: HashMap<u32, (u64, u64)> = root_idxs.into_iter().zip(saved_usn).collect();
     Some((
         Inner {
             entries,
@@ -1170,7 +1233,9 @@ fn load_inner_from(path: &std::path::Path, expected_roots: &[String]) -> Option<
 
 /// 启动时尝试加载落盘索引；成功后为每根启动监控线程 + USN 差量线程
 fn load_index(roots: &[String]) -> bool {
-    let Some(path) = index_file_path() else { return false };
+    let Some(path) = index_file_path() else {
+        return false;
+    };
     let (inner, roots_reg, usn_map) = match load_inner_from(path.as_path(), roots) {
         Some(r) => r,
         None => {
@@ -1190,10 +1255,7 @@ fn load_index(roots: &[String]) -> bool {
         let mut g = index_rw().write().unwrap();
         *g = inner;
     }
-    let map: HashMap<String, u32> = roots_reg
-        .iter()
-        .map(|(i, p)| (p.clone(), *i))
-        .collect();
+    let map: HashMap<String, u32> = roots_reg.iter().map(|(i, p)| (p.clone(), *i)).collect();
     *roots_list().lock().unwrap() = roots_reg.clone();
     // USN 差量进度入库
     *usn_state().lock().unwrap() = usn_map;
@@ -1202,7 +1264,12 @@ fn load_index(roots: &[String]) -> bool {
     for (r, idx) in map {
         let r2 = r.clone();
         std::thread::spawn(move || monitor_loop(idx, &r2));
-        let (lu, jid) = usn_state().lock().unwrap().get(&idx).copied().unwrap_or((0, 0));
+        let (lu, jid) = usn_state()
+            .lock()
+            .unwrap()
+            .get(&idx)
+            .copied()
+            .unwrap_or((0, 0));
         if lu > 0 && jid != 0 && is_drive_root(&r) {
             catchups.push((idx, r, lu, jid));
         }
@@ -1290,9 +1357,7 @@ pub fn startup(cfg_drives: &[String]) {
 }
 
 fn is_drive_root(display: &str) -> bool {
-    display.len() == 3
-        && display.as_bytes()[1] == b':'
-        && display.as_bytes()[2] == b'\\'
+    display.len() == 3 && display.as_bytes()[1] == b':' && display.as_bytes()[2] == b'\\'
 }
 
 /// 根条目的活跃子项数（落盘守卫 / 枚举异常检测共用）
@@ -1363,7 +1428,15 @@ fn build_from_mft(root_idx: u32, display: &str, raws: Vec<crate::mft::RawEntry>)
         debug_assert_eq!(inner.entries.len() as u32, base + rank_of[s]);
         // 只给目录登记 frn（USN 差量只需父定位；文件删除按父FRN+名字定位）
         let frn = if r.dir { r.rec } else { 0 };
-        push_entry(&mut inner, parent_idx, r.name.clone(), r.dir, r.size, r.mtime, frn);
+        push_entry(
+            &mut inner,
+            parent_idx,
+            r.name.clone(),
+            r.dir,
+            r.size,
+            r.mtime,
+            frn,
+        );
     }
     drop(inner);
     // 目录路径重建：从根沿兄弟链 BFS（目录全部登记 dir_paths/path_idx，供
@@ -1441,7 +1514,10 @@ fn build_and_monitor(root: String) {
         }
     }
     let n = index_rw().read().map(|i| i.entries.len()).unwrap_or(0);
-    crate::flog!("[秒搜] 索引完成 {display}（{mode}）：{n} 条目，耗时 {:?}", t0.elapsed());
+    crate::flog!(
+        "[秒搜] 索引完成 {display}（{mode}）：{n} 条目，耗时 {:?}",
+        t0.elapsed()
+    );
     if INDEX_PENDING.fetch_sub(1, Ordering::SeqCst) == 1 {
         INDEX_READY.store(true, Ordering::SeqCst);
         save_index();
@@ -1832,7 +1908,11 @@ fn usn_apply(evs: &[UsnEvent]) -> (usize, usize, usize, usize) {
 fn full_rescan_root(root_idx: u32, display: &str) {
     RESCAN_GEN.fetch_add(1, Ordering::SeqCst);
     // 重扫前先取 journal 进度（T_q < 重扫状态完成时刻 → 差量宁可重复不漏）
-    let usn_row = if is_drive_root(display) { query_usn_row(display) } else { None };
+    let usn_row = if is_drive_root(display) {
+        query_usn_row(display)
+    } else {
+        None
+    };
     {
         let mut inner = index_rw().write().unwrap();
         remove_subtree(&mut inner, root_idx);
@@ -1871,7 +1951,10 @@ fn full_rescan_root(root_idx: u32, display: &str) {
         (0, 0)
     };
     usn_state().lock().unwrap().insert(root_idx, row);
-    crate::flog!("[秒搜] {display} 全量重扫完成（{mode}），USN 进度 {:?}", row);
+    crate::flog!(
+        "[秒搜] {display} 全量重扫完成（{mode}），USN 进度 {:?}",
+        row
+    );
 }
 
 /// 启动差量回放（规格 §3.3）。lu/jid 来自快照；完成时前推 USN_STATE 并落盘。
@@ -1935,7 +2018,10 @@ fn catchup_root(root_idx: u32, display: &str, lu: u64, jid: u64) {
         }
     }
     unsafe { usn_win::CloseHandle(h) };
-    usn_state().lock().unwrap().insert(root_idx, (next as u64, cur_jid));
+    usn_state()
+        .lock()
+        .unwrap()
+        .insert(root_idx, (next as u64, cur_jid));
     crate::flog!(
         "[USN] {display} 差量完成：+{adds} -{removes} ~{refreshes} skip={skips}（{lu}→{next}）"
     );
@@ -1944,7 +2030,6 @@ fn catchup_root(root_idx: u32, display: &str, lu: u64, jid: u64) {
 }
 
 // ---------- 自建索引查询 ----------
-
 
 pub fn index_query(q: &Query, max_results: usize) -> Vec<Hit> {
     let inner = index_rw().read().unwrap();
@@ -2006,10 +2091,10 @@ pub fn index_query(q: &Query, max_results: usize) -> Vec<Hit> {
 mod win {
     pub use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     pub use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, ReadDirectoryChangesW,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
         FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        FILE_SHARE_WRITE, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
+        INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadDirectoryChangesW,
     };
 }
 
@@ -2082,10 +2167,22 @@ mod tests {
 
     #[test]
     fn test_parse_size() {
-        assert!(matches!(parse_size("empty"), Some(SizeSpec::Cmp(CMP_EQ, 0))));
-        assert!(matches!(parse_size(">1mb"), Some(SizeSpec::Cmp(CMP_GT, 1_048_576))));
-        assert!(matches!(parse_size("small"), Some(SizeSpec::Band(10_240, 102_400))));
-        assert!(matches!(parse_size("2048"), Some(SizeSpec::Cmp(CMP_EQ, 2048))));
+        assert!(matches!(
+            parse_size("empty"),
+            Some(SizeSpec::Cmp(CMP_EQ, 0))
+        ));
+        assert!(matches!(
+            parse_size(">1mb"),
+            Some(SizeSpec::Cmp(CMP_GT, 1_048_576))
+        ));
+        assert!(matches!(
+            parse_size("small"),
+            Some(SizeSpec::Band(10_240, 102_400))
+        ));
+        assert!(matches!(
+            parse_size("2048"),
+            Some(SizeSpec::Cmp(CMP_EQ, 2048))
+        ));
         assert!(parse_size("abc").is_none());
         // 非法值在 parse_token 层回退为字面量
         let q = parse_query("size:abc");
@@ -2095,8 +2192,14 @@ mod tests {
     #[test]
     fn test_parse_date() {
         assert!(matches!(parse_date("today"), Some(DateSpec::Band(_, _))));
-        assert!(matches!(parse_date("thismonth"), Some(DateSpec::Band(_, _))));
-        assert!(matches!(parse_date(">2024-06-01"), Some(DateSpec::Band(_, i64::MAX))));
+        assert!(matches!(
+            parse_date("thismonth"),
+            Some(DateSpec::Band(_, _))
+        ));
+        assert!(matches!(
+            parse_date(">2024-06-01"),
+            Some(DateSpec::Band(_, i64::MAX))
+        ));
         assert!(parse_date("notadate").is_none());
     }
 
@@ -2144,10 +2247,19 @@ mod tests {
         let hits = index_query(&scoped(&tag, "txt !a1"), MAX_RESULTS);
         assert_eq!(hits.len(), 2, "txt !a1: {hits:?}"); // root.txt + a2.TXT
         // ext
-        assert_eq!(index_query(&scoped(&tag, "ext:txt;md"), MAX_RESULTS).len(), 3);
+        assert_eq!(
+            index_query(&scoped(&tag, "ext:txt;md"), MAX_RESULTS).len(),
+            3
+        );
         // size
-        assert_eq!(index_query(&scoped(&tag, "size:>1kb"), MAX_RESULTS).len(), 1);
-        assert_eq!(index_query(&scoped(&tag, "size:small"), MAX_RESULTS).len(), 1);
+        assert_eq!(
+            index_query(&scoped(&tag, "size:>1kb"), MAX_RESULTS).len(),
+            1
+        );
+        assert_eq!(
+            index_query(&scoped(&tag, "size:small"), MAX_RESULTS).len(),
+            1
+        );
         // folder:/file:
         assert_eq!(index_query(&scoped(&tag, "folder:"), MAX_RESULTS).len(), 3); // root/alpha/sub1
         assert_eq!(index_query(&scoped(&tag, "file:"), MAX_RESULTS).len(), 4);
@@ -2156,7 +2268,10 @@ mod tests {
         assert_eq!(hits.len(), 2, "path:sub1: {hits:?}");
         assert!(hits.iter().all(|h| h.path.contains("sub1")));
         // path: 覆盖深层后代（父目录路径前缀语义）
-        assert_eq!(index_query(&scoped(&tag, "path:alpha file:"), MAX_RESULTS).len(), 3);
+        assert_eq!(
+            index_query(&scoped(&tag, "path:alpha file:"), MAX_RESULTS).len(),
+            3
+        );
 
         // ---- 增量事件 ----
         // ADDED 文件
@@ -2202,8 +2317,14 @@ mod tests {
     #[test]
     fn test_parse_notify_events() {
         // 两条记录的链
-        let name1: Vec<u8> = "a.txt".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let name2: Vec<u8> = "b.log".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let name1: Vec<u8> = "a.txt"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let name2: Vec<u8> = "b.log"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
         let mut data = Vec::new();
         let rec1_padded = (12 + name1.len()).div_ceil(4) * 4;
         data.extend_from_slice(&(rec1_padded as u32).to_le_bytes());
@@ -2250,18 +2371,23 @@ mod tests {
             v.into_iter().map(|(_, p)| p).collect()
         };
         // 加载 → 结构一致
-        let (inner, roots_reg, _usn_map) = load_inner_from(&path, &expected).expect("roundtrip load");
+        let (inner, roots_reg, _usn_map) =
+            load_inner_from(&path, &expected).expect("roundtrip load");
         assert!(inner.dir_paths.values().any(|p| p.as_ref() == rp.as_str()));
-        assert!(inner
-            .entries
-            .iter()
-            .any(|e| e.name.as_ref() == "p1.txt" && e.size == 10));
+        assert!(
+            inner
+                .entries
+                .iter()
+                .any(|e| e.name.as_ref() == "p1.txt" && e.size == 10)
+        );
         assert!(roots_reg.iter().any(|(_, p)| p == &rp));
         // 目录路径 BFS 应覆盖子目录
-        assert!(inner
-            .dir_paths
-            .values()
-            .any(|p| p.ends_with("\\palpha\\psub")));
+        assert!(
+            inner
+                .dir_paths
+                .values()
+                .any(|p| p.ends_with("\\palpha\\psub"))
+        );
         // 根列表不匹配 → 拒绝加载（触发重建）
         expected[0] = "C:\\definitely_not_a_root\\".into();
         assert!(load_inner_from(&path, &expected).is_none());
@@ -2272,7 +2398,14 @@ mod tests {
     // ---------- 十九轮：USN 差量 ----------
 
     /// 合成一条 V2 记录（name UTF-16，4 字节对齐）
-    fn make_v2_rec(frn: u64, pfrn: u64, reason: u32, attrs: u32, name: &str, major: u16) -> Vec<u8> {
+    fn make_v2_rec(
+        frn: u64,
+        pfrn: u64,
+        reason: u32,
+        attrs: u32,
+        name: &str,
+        major: u16,
+    ) -> Vec<u8> {
         let mut name_b: Vec<u8> = name.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let reclen = (60 + name_b.len()).div_ceil(4) * 4;
         let mut v = Vec::with_capacity(reclen);
@@ -2343,7 +2476,10 @@ mod tests {
             inner.dir_paths.insert(sidx, Arc::clone(&arc));
             inner.path_idx.insert(arc, sidx);
         }
-        usn_state().lock().unwrap().insert(idx, (0xDEAD_BEEF_1234, 0xABCD));
+        usn_state()
+            .lock()
+            .unwrap()
+            .insert(idx, (0xDEAD_BEEF_1234, 0xABCD));
         // 落盘（全部根：全局索引与其他测试共享）→ 加载 → frn/frn_dir/USN 进度一致
         let path = std::env::temp_dir().join(format!("wfm_idx_{tag}.bin"));
         let roots_all = roots_list().lock().unwrap().clone();
@@ -2426,7 +2562,10 @@ mod tests {
         assert_eq!(index_query(&scoped(&tag, "u1"), MAX_RESULTS).len(), 1);
         // 删除（父 FRN + 名字定位）
         std::fs::remove_file(tmp.join("u1.txt")).unwrap();
-        let ev_del = UsnEvent { reason: USN_REASON_FILE_DELETE, ..ev_file };
+        let ev_del = UsnEvent {
+            reason: USN_REASON_FILE_DELETE,
+            ..ev_file
+        };
         usn_apply(&[ev_del]);
         assert_eq!(index_query(&scoped(&tag, "u1"), MAX_RESULTS).len(), 0);
         // 数据变化：size 刷新
@@ -2464,10 +2603,13 @@ mod tests {
         assert!(next >= first, "next={next} first={first}");
         // 读取一批记录验证解析链路
         let mut buf = vec![0u8; 64 * 1024];
-        let (end, evs) = read_usn_records(h, jid, first.max(0), &mut buf)
-            .expect("journal 读取失败");
+        let (end, evs) =
+            read_usn_records(h, jid, first.max(0), &mut buf).expect("journal 读取失败");
         assert!(end >= first);
-        eprintln!("journal: id={jid:#x} next={next} 首批事件 {} 条（读到 {end}）", evs.len());
+        eprintln!(
+            "journal: id={jid:#x} next={next} 首批事件 {} 条（读到 {end}）",
+            evs.len()
+        );
         unsafe { usn_win::CloseHandle(h) };
     }
 }

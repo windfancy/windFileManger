@@ -9,18 +9,15 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
-use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData, EmptyClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
-};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Shell::{
-    DragQueryFileW, ILCreateFromPathW, SHOpenFolderAndSelectItems, ShellExecuteW,
-    SHFILEOPSTRUCTW, FO_DELETE, FOF_ALLOWUNDO, FOF_SILENT,
-    HDROP,
+    DragQueryFileW, FO_DELETE, FOF_ALLOWUNDO, FOF_SILENT, HDROP, ILCreateFromPathW,
+    SHFILEOPSTRUCTW, SHOpenFolderAndSelectItems, ShellExecuteW,
 };
 
 /// 剥离 `\\?\` 前缀（SHFileOperationW 不接受 verbatim 路径）
@@ -63,7 +60,14 @@ pub fn open_native(path: &Path) -> Result<(), String> {
     let verb = wide("open");
     let file = wide(&p);
     let r = unsafe {
-        ShellExecuteW(0 as HWND, verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 5 /*SW_SHOW*/)
+        ShellExecuteW(
+            0 as HWND,
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            5, /*SW_SHOW*/
+        )
     };
     if r as isize <= 32 {
         return Err("打开失败：没有关联的程序或路径不可访问".to_string());
@@ -94,7 +98,14 @@ pub fn open_shell_uri(uri: &str) -> Result<(), String> {
     let verb = wide("open");
     let file = wide(uri);
     let r = unsafe {
-        ShellExecuteW(0 as HWND, verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 5 /*SW_SHOW*/)
+        ShellExecuteW(
+            0 as HWND,
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            5, /*SW_SHOW*/
+        )
     };
     if r as isize <= 32 {
         return Err(format!("打开失败：系统没有处理 {uri} 的程序"));
@@ -109,7 +120,14 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
     let app = wide("cmd.exe");
     let args = wide(&terminal_args(&d));
     let r = unsafe {
-        ShellExecuteW(0 as HWND, verb.as_ptr(), app.as_ptr(), args.as_ptr(), std::ptr::null(), 5 /*SW_SHOW*/)
+        ShellExecuteW(
+            0 as HWND,
+            verb.as_ptr(),
+            app.as_ptr(),
+            args.as_ptr(),
+            std::ptr::null(),
+            5, /*SW_SHOW*/
+        )
     };
     if r as isize <= 32 {
         return Err("打开终端失败".to_string());
@@ -178,7 +196,11 @@ pub fn write_file_clipboard(paths: &[PathBuf], cut: bool) -> Result<(), String> 
         let fmt_name = wide("Preferred DropEffect");
         let fmt = unsafe { RegisterClipboardFormatW(fmt_name.as_ptr()) };
         if fmt != 0 {
-            let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+            let effect = if cut {
+                DROPEFFECT_MOVE
+            } else {
+                DROPEFFECT_COPY
+            };
             let h2 = unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) };
             if !h2.is_null() {
                 let dst2 = unsafe { GlobalLock(h2) };
@@ -301,7 +323,11 @@ pub fn clipboard_is_cut() -> bool {
 
 // ---- 复制 / 移动（自实现，带唯一名处理）----
 
-pub fn copy_recursive(src: &Path, dst_root: &Path, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<u64> {
+pub fn copy_recursive(
+    src: &Path,
+    dst_root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<u64> {
     copy_recursive_at(src, dst_root, cancel, 0)
 }
 
@@ -344,7 +370,11 @@ fn copy_recursive_at(
     }
 }
 
-pub fn move_one(src: &Path, dst_root: &Path, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<u64> {
+pub fn move_one(
+    src: &Path,
+    dst_root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<u64> {
     let md = std::fs::metadata(src)?;
     // 同卷 rename，跨卷退化为复制+删除
     if std::fs::rename(src, dst_root).is_ok() {
@@ -365,8 +395,14 @@ pub fn unique_dst(dst_dir: &Path, name: &str) -> PathBuf {
     if !candidate.exists() {
         return candidate;
     }
-    let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = Path::new(name).extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = Path::new(name)
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
     let pid = std::process::id();
     for i in 1..1000u32 {
         let cand = dst_dir.join(format!("{stem} ({i}){ext}"));

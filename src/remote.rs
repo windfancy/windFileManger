@@ -10,7 +10,7 @@
 //!   WNetAddConnection2W（等同 net use），FTP 走 USER/PASS，WebDAV 走 Basic。
 //! - 第一版只读：浏览/导航/排序/预览元信息可用；写操作由 UI 层拦截。
 
-use crate::fs::{self, RawEntry, CAT_FOLDER};
+use crate::fs::{self, CAT_FOLDER, RawEntry};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
@@ -27,14 +27,20 @@ pub struct Cred {
 
 pub fn is_remote(p: &str) -> bool {
     p.starts_with("\\\\")
-        || ["ftp://", "http://", "https://", "dlna://"].iter().any(|s| p.starts_with(s))
+        || ["ftp://", "http://", "https://", "dlna://"]
+            .iter()
+            .any(|s| p.starts_with(s))
 }
 
 /// URL 的身份键（用于凭证匹配）：`\\host` 或 `scheme://host:port`
 pub fn host_key(url: &str) -> String {
     let u = url.trim();
     if u.starts_with("\\\\") {
-        let h = u.trim_start_matches('\\').split(['\\', '/']).next().unwrap_or("");
+        let h = u
+            .trim_start_matches('\\')
+            .split(['\\', '/'])
+            .next()
+            .unwrap_or("");
         return format!(r"\\{}", h.to_lowercase());
     }
     match u.split_once("://") {
@@ -68,8 +74,11 @@ pub fn parent_url(url: &str) -> Option<String> {
     if u.starts_with("\\\\") {
         // \\host\share\a\b -> …逐级剥到 \\host；\\host 无父级
         let trimmed = u.trim_end_matches(['\\', '/']);
-        let parts: Vec<&str> =
-            trimmed.trim_start_matches('\\').split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        let parts: Vec<&str> = trimmed
+            .trim_start_matches('\\')
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .collect();
         if parts.len() <= 1 {
             return None;
         }
@@ -98,7 +107,11 @@ pub fn crumbs_for(url: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let u = url.trim();
     if u.starts_with("\\\\") {
-        let parts: Vec<&str> = u.trim_matches('\\').split('\\').filter(|s| !s.is_empty()).collect();
+        let parts: Vec<&str> = u
+            .trim_matches('\\')
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .collect();
         if parts.is_empty() {
             return out;
         }
@@ -133,7 +146,11 @@ pub fn crumbs_for(url: &str) -> Vec<(String, String)> {
             continue;
         }
         let dec = percent_decode(seg);
-        acc = if skip_next_join { acc.clone() } else { format!("{acc}/{}", seg) };
+        acc = if skip_next_join {
+            acc.clone()
+        } else {
+            format!("{acc}/{}", seg)
+        };
         skip_next_join = false;
         if acc.ends_with('/') {
             acc.pop();
@@ -149,10 +166,11 @@ pub fn display_label(url: &str) -> String {
     let u = url.trim().trim_end_matches(['\\', '/']);
     // dlna 的 objectID 不可读，直接用 host:port
     if let Some((scheme, rest)) = u.split_once("://")
-        && scheme == "dlna" {
-            let auth = rest.split(['/', '?']).next().unwrap_or(rest);
-            return format!("DLNA {auth}");
-        }
+        && scheme == "dlna"
+    {
+        let auth = rest.split(['/', '?']).next().unwrap_or(rest);
+        return format!("DLNA {auth}");
+    }
     if let Some(pos) = u.rfind(['\\', '/']) {
         let last = &u[pos + 1..];
         if !last.is_empty() {
@@ -175,12 +193,14 @@ pub fn percent_decode(s: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
-                out.push(h * 16 + l);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+            continue;
+        }
         if b[i] == b'+' {
             out.push(b' '); // 查询串风格，尽力而为
         } else {
@@ -232,7 +252,11 @@ fn base64_encode(s: &str) -> String {
         let n = ((last[0] as u32) << 16) | ((last.get(1).copied().unwrap_or(0) as u32) << 8);
         out.push(T[(n >> 18 & 63) as usize] as char);
         out.push(T[(n >> 12 & 63) as usize] as char);
-        out.push(if rem > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' });
+        out.push(if rem > 1 {
+            T[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
         out.push('=');
     }
     out
@@ -262,7 +286,8 @@ fn xml_unescape(s: &str) -> String {
                 }
                 None => {
                     if let Some(num) = ent.strip_prefix('#') {
-                        let cp = if let Some(hex) = num.strip_prefix('x').or(num.strip_prefix('X')) {
+                        let cp = if let Some(hex) = num.strip_prefix('x').or(num.strip_prefix('X'))
+                        {
                             u32::from_str_radix(hex, 16).ok()
                         } else {
                             num.parse::<u32>().ok()
@@ -341,7 +366,9 @@ fn xml_blocks(text: &str, tag: &str) -> Vec<String> {
     let mut from = 0;
     while let Some(rel) = low[from..].find('<') {
         let i = from + rel;
-        let Some(gt_rel) = low[i..].find('>') else { break };
+        let Some(gt_rel) = low[i..].find('>') else {
+            break;
+        };
         let gt = i + gt_rel;
         let open = &low[i + 1..gt];
         let name = open
@@ -355,7 +382,9 @@ fn xml_blocks(text: &str, tag: &str) -> Vec<String> {
             let mut done = false;
             while let Some(rel2) = low[j..].find("</") {
                 let ci = j + rel2;
-                let Some(cgt_rel) = low[ci..].find('>') else { break };
+                let Some(cgt_rel) = low[ci..].find('>') else {
+                    break;
+                };
                 let cgt = ci + cgt_rel;
                 let cname = &low[ci + 2..cgt];
                 let clocal = cname.rsplit(':').next().unwrap_or(cname);
@@ -378,9 +407,12 @@ fn xml_blocks(text: &str, tag: &str) -> Vec<String> {
 }
 
 fn month_of(m: &str) -> Option<u32> {
-    const M: [&str; 12] =
-        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    M.iter().position(|x| x.eq_ignore_ascii_case(m)).map(|i| i as u32 + 1)
+    const M: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    M.iter()
+        .position(|x| x.eq_ignore_ascii_case(m))
+        .map(|i| i as u32 + 1)
 }
 
 fn local_ts(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
@@ -404,8 +436,9 @@ struct Url {
 }
 
 fn parse_url(u: &str) -> Result<Url, String> {
-    let (scheme, rest) =
-        u.split_once("://").ok_or_else(|| format!("URL 缺少协议前缀：{u}"))?;
+    let (scheme, rest) = u
+        .split_once("://")
+        .ok_or_else(|| format!("URL 缺少协议前缀：{u}"))?;
     let https = match scheme {
         "http" => false,
         "https" => true,
@@ -424,7 +457,13 @@ fn parse_url(u: &str) -> Result<Url, String> {
     if host.is_empty() {
         return Err("URL 缺少主机名".into());
     }
-    Ok(Url { https, port, host, path: percent_encode_path(&path), base: format!("{scheme}://{authority}") })
+    Ok(Url {
+        https,
+        port,
+        host,
+        path: percent_encode_path(&path),
+        base: format!("{scheme}://{authority}"),
+    })
 }
 
 struct HttpResp {
@@ -465,7 +504,10 @@ fn http_request(
 
     let mut req = format!(
         "{method} {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: windFileManger/0.2\r\nConnection: close\r\nContent-Length: {}\r\n",
-        u.path, u.host, u.port, body.len()
+        u.path,
+        u.host,
+        u.port,
+        body.len()
     );
     if let Some(c) = cred.filter(|c| !c.user.is_empty()) {
         let token = base64_encode(&format!("{}:{}", c.user, c.pass));
@@ -475,8 +517,12 @@ fn http_request(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| format!("发送请求失败：{e}"))?;
-    stream.write_all(body).map_err(|e| format!("发送请求体失败：{e}"))?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("发送请求失败：{e}"))?;
+    stream
+        .write_all(body)
+        .map_err(|e| format!("发送请求体失败：{e}"))?;
     stream.flush().ok();
 
     let mut reader = BufReader::new(stream);
@@ -484,7 +530,9 @@ fn http_request(
     let mut status = 0u16;
     for _ in 0..3 {
         let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| format!("读取响应失败：{e}"))?;
+        reader
+            .read_line(&mut line)
+            .map_err(|e| format!("读取响应失败：{e}"))?;
         if line.is_empty() {
             return Err("连接被服务器关闭".into());
         }
@@ -512,7 +560,9 @@ fn http_request(
     let mut chunked = false;
     loop {
         let mut l = String::new();
-        reader.read_line(&mut l).map_err(|e| format!("读取头部失败：{e}"))?;
+        reader
+            .read_line(&mut l)
+            .map_err(|e| format!("读取头部失败：{e}"))?;
         let t = l.trim_end();
         if t.is_empty() {
             break;
@@ -532,11 +582,15 @@ fn http_request(
         read_chunked(&mut reader)?
     } else if let Some(n) = content_length {
         let mut buf = vec![0u8; n];
-        reader.read_exact(&mut buf).map_err(|e| format!("读取响应体失败：{e}"))?;
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("读取响应体失败：{e}"))?;
         buf
     } else {
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).map_err(|e| format!("读取响应体失败：{e}"))?;
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取响应体失败：{e}"))?;
         buf
     };
     Ok(HttpResp { status, body })
@@ -576,7 +630,9 @@ fn read_chunked(r: &mut impl Read) -> Result<Vec<u8>, String> {
 fn tls_stream(host: &str, tcp: TcpStream) -> Result<impl Read + Write, String> {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+    use rustls::{
+        ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned,
+    };
 
     #[derive(Debug)]
     struct NoVerify;
@@ -626,8 +682,7 @@ fn tls_stream(host: &str, tcp: TcpStream) -> Result<impl Read + Write, String> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify))
         .with_no_client_auth();
-    let name = ServerName::try_from(host.to_string())
-        .map_err(|_| "TLS 主机名无效".to_string())?;
+    let name = ServerName::try_from(host.to_string()).map_err(|_| "TLS 主机名无效".to_string())?;
     let conn = ClientConnection::new(std::sync::Arc::new(cfg), name)
         .map_err(|e| format!("TLS 初始化失败：{e}"))?;
     Ok(StreamOwned::new(conn, tcp))
@@ -643,7 +698,10 @@ fn http_err_hint(status: u16, body: &str) -> String {
             if t.is_empty() {
                 format!("服务器错误（HTTP {status}）")
             } else {
-                format!("服务器错误（HTTP {status}）：{}", t.chars().take(80).collect::<String>())
+                format!(
+                    "服务器错误（HTTP {status}）：{}",
+                    t.chars().take(80).collect::<String>()
+                )
             }
         }
         _ => format!("HTTP {status}"),
@@ -685,7 +743,9 @@ fn dav_list(url: &str, cred: Option<&Cred>) -> Result<Vec<RawEntry>, String> {
         // 跳过自身
         let href_dec = percent_decode(&href);
         let href_norm = href_dec.trim_end_matches('/');
-        if href_norm == want_path.trim_end_matches('/') || href_norm == want_dec.trim_end_matches('/') {
+        if href_norm == want_path.trim_end_matches('/')
+            || href_norm == want_dec.trim_end_matches('/')
+        {
             continue;
         }
         let name = match xml_child(&block, "displayname").filter(|s| !s.is_empty()) {
@@ -705,10 +765,22 @@ fn dav_list(url: &str, cred: Option<&Cred>) -> Result<Vec<RawEntry>, String> {
             .and_then(|s| chrono::DateTime::parse_from_rfc2822(s.trim()).ok())
             .map(|t| t.timestamp())
             .unwrap_or(0);
-        let ext = if is_dir { String::new() } else { fs::ext_of(&name) };
-        let category = if is_dir { CAT_FOLDER } else { fs::category_for_ext(&ext) };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            fs::ext_of(&name)
+        };
+        let category = if is_dir {
+            CAT_FOLDER
+        } else {
+            fs::category_for_ext(&ext)
+        };
         out.push(RawEntry {
-            path: if is_dir && !full.ends_with('/') { format!("{full}/") } else { full },
+            path: if is_dir && !full.ends_with('/') {
+                format!("{full}/")
+            } else {
+                full
+            },
             name,
             is_dir,
             size: if is_dir { 0 } else { size },
@@ -741,7 +813,10 @@ impl FtpConn {
         let s = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
             .map_err(|e| format!("连接失败：{e}"))?;
         s.set_read_timeout(Some(Duration::from_secs(20))).ok();
-        let mut c = Self { reader: BufReader::new(s.try_clone().map_err(|e| e.to_string())?), ctrl: s };
+        let mut c = Self {
+            reader: BufReader::new(s.try_clone().map_err(|e| e.to_string())?),
+            ctrl: s,
+        };
         let (code, _) = c.read_reply()?;
         if code != 220 {
             return Err(format!("FTP 服务器拒绝连接（{code}）"));
@@ -751,11 +826,15 @@ impl FtpConn {
 
     fn read_reply(&mut self) -> Result<(u16, String), String> {
         let mut first = String::new();
-        self.reader.read_line(&mut first).map_err(|e| format!("连接中断：{e}"))?;
+        self.reader
+            .read_line(&mut first)
+            .map_err(|e| format!("连接中断：{e}"))?;
         if first.len() < 3 {
             return Err(format!("FTP 响应异常：{first}"));
         }
-        let code: u16 = first[..3].parse().map_err(|_| format!("FTP 响应异常：{first}"))?;
+        let code: u16 = first[..3]
+            .parse()
+            .map_err(|_| format!("FTP 响应异常：{first}"))?;
         let mut text = first.clone();
         // 多行回复：NNN- … 直到 NNN 空格
         if first.as_bytes().get(3) == Some(&b'-') {
@@ -795,7 +874,10 @@ impl FtpConn {
         if code == 230 || code == 202 {
             Ok(())
         } else {
-            Err(format!("FTP 登录失败（{code}）：账号或密码错误（{}）", first_line(&msg)))
+            Err(format!(
+                "FTP 登录失败（{code}）：账号或密码错误（{}）",
+                first_line(&msg)
+            ))
         }
     }
 
@@ -882,7 +964,10 @@ fn first_line(s: &str) -> String {
 
 fn ftp_list(url: &str, cred: Option<&Cred>) -> Result<Vec<RawEntry>, String> {
     // 独立解析（parse_url 仅接受 http/https）
-    let rest = url.trim().trim_start_matches("ftp://").trim_start_matches("ftps://");
+    let rest = url
+        .trim()
+        .trim_start_matches("ftp://")
+        .trim_start_matches("ftps://");
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
@@ -910,7 +995,11 @@ fn ftp_list(url: &str, cred: Option<&Cred>) -> Result<Vec<RawEntry>, String> {
     Ok(raw
         .into_iter()
         .map(|mut e| {
-            e.path = format!("{}{}", base.trim_end_matches('/'), enc_join(&u.path, &e.name));
+            e.path = format!(
+                "{}{}",
+                base.trim_end_matches('/'),
+                enc_join(&u.path, &e.name)
+            );
             e
         })
         .collect())
@@ -950,8 +1039,16 @@ fn parse_mlsd(text: &str) -> Vec<RawEntry> {
                 }
             }
         }
-        let ext = if is_dir { String::new() } else { fs::ext_of(name) };
-        let category = if is_dir { CAT_FOLDER } else { fs::category_for_ext(&ext) };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            fs::ext_of(name)
+        };
+        let category = if is_dir {
+            CAT_FOLDER
+        } else {
+            fs::category_for_ext(&ext)
+        };
         out.push(RawEntry {
             name: name.to_string(),
             path: String::new(),
@@ -997,8 +1094,7 @@ fn parse_unix_list(text: &str) -> Vec<RawEntry> {
             continue;
         }
         // DOS 风格优先判断：03-01-2020  10:00AM  <DIR>  name（字段数少于 UNIX）
-        if f[0].matches('-').count() == 2 && f[0].matches('/').count() == 0 && f[0].len() >= 8
-        {
+        if f[0].matches('-').count() == 2 && f[0].matches('/').count() == 0 && f[0].len() >= 8 {
             if let Some(e) = parse_dos_line(&f, line) {
                 out.push(e);
             }
@@ -1020,8 +1116,16 @@ fn parse_unix_list(text: &str) -> Vec<RawEntry> {
             continue;
         }
         let mtime = parse_ls_time(f[5], f[6], f[7]);
-        let ext = if is_dir { String::new() } else { fs::ext_of(&name) };
-        let category = if is_dir { CAT_FOLDER } else { fs::category_for_ext(&ext) };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            fs::ext_of(&name)
+        };
+        let category = if is_dir {
+            CAT_FOLDER
+        } else {
+            fs::category_for_ext(&ext)
+        };
         let hidden = name.starts_with('.');
         out.push(RawEntry {
             name,
@@ -1058,8 +1162,16 @@ fn parse_dos_line(f: &[&str], _line: &str) -> Option<RawEntry> {
         return None;
     }
     let size: i64 = if is_dir { 0 } else { f[2].parse().unwrap_or(0) };
-    let ext = if is_dir { String::new() } else { fs::ext_of(&name) };
-    let category = if is_dir { CAT_FOLDER } else { fs::category_for_ext(&ext) };
+    let ext = if is_dir {
+        String::new()
+    } else {
+        fs::ext_of(&name)
+    };
+    let category = if is_dir {
+        CAT_FOLDER
+    } else {
+        fs::category_for_ext(&ext)
+    };
     Some(RawEntry {
         name,
         path: String::new(),
@@ -1125,14 +1237,7 @@ fn smb_ensure_session(remote: &str, cred: Option<&Cred>) -> Result<(), String> {
         lpComment: std::ptr::null_mut(),
         lpProvider: std::ptr::null_mut(),
     };
-    let rc = unsafe {
-        WNetAddConnection2W(
-            &res,
-            u16pass.as_ptr(),
-            u16user.as_ptr(),
-            0,
-        )
-    };
+    let rc = unsafe { WNetAddConnection2W(&res, u16pass.as_ptr(), u16user.as_ptr(), 0) };
     match rc {
         0 | ERROR_ALREADY_ASSIGNED | ERROR_DEVICE_ALREADY_REMEMBERED => Ok(()),
         1219 => Ok(()), // 同一用户多重会话冲突：现有会话可用
@@ -1143,7 +1248,11 @@ fn smb_ensure_session(remote: &str, cred: Option<&Cred>) -> Result<(), String> {
 }
 
 fn smb_list(url: &str, cred: Option<&Cred>) -> Result<Vec<RawEntry>, String> {
-    let parts: Vec<&str> = url.trim_matches('\\').split('\\').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = url
+        .trim_matches('\\')
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
     match parts.len() {
         0 => Err("SMB 地址缺少主机名".into()),
         1 => {
@@ -1178,8 +1287,16 @@ fn list_unc(path: &Path) -> std::io::Result<Vec<RawEntry>> {
         let hidden = md.file_attributes() & HIDDEN_OR_SYSTEM != 0;
         let is_dir = md.is_dir();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let ext = if is_dir { String::new() } else { fs::ext_of(&name) };
-        let category = if is_dir { CAT_FOLDER } else { fs::category_for_ext(&ext) };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            fs::ext_of(&name)
+        };
+        let category = if is_dir {
+            CAT_FOLDER
+        } else {
+            fs::category_for_ext(&ext)
+        };
         let mtime = md
             .modified()
             .ok()
@@ -1312,7 +1429,10 @@ fn dlna_resolve(hostport: &str) -> Result<String, String> {
     }
     // 1) SSDP 发现（2.5 秒窗口）
     if let Ok(Some(ctrl)) = ssdp_find(hostport, 2500) {
-        DLNA_CACHE.lock().unwrap().insert(hostport.to_string(), ctrl.clone());
+        DLNA_CACHE
+            .lock()
+            .unwrap()
+            .insert(hostport.to_string(), ctrl.clone());
         return Ok(ctrl);
     }
     // 2) 回退：常见端口直探标准 MiniDLNA 路径
@@ -1332,18 +1452,25 @@ fn dlna_resolve(hostport: &str) -> Result<String, String> {
         for path in ["/Control/ContentDirectory", "/control/ContentDirectory"] {
             let ctrl = format!("{base}{path}");
             if dlna_browse(&ctrl, "0", 1).is_ok() {
-                DLNA_CACHE.lock().unwrap().insert(hostport.to_string(), ctrl.clone());
+                DLNA_CACHE
+                    .lock()
+                    .unwrap()
+                    .insert(hostport.to_string(), ctrl.clone());
                 return Ok(ctrl);
             }
         }
         // description.xml → 解析控制 URL
         if let Ok(resp) = http_request("GET", &format!("{base}/description.xml"), &[], b"", None)
             && resp.status == 200
-                && let Some(ctrl) = parse_device_desc(&resp.text(), &base)
-                    && dlna_browse(&ctrl, "0", 1).is_ok() {
-                        DLNA_CACHE.lock().unwrap().insert(hostport.to_string(), ctrl.clone());
-                        return Ok(ctrl);
-                    }
+            && let Some(ctrl) = parse_device_desc(&resp.text(), &base)
+            && dlna_browse(&ctrl, "0", 1).is_ok()
+        {
+            DLNA_CACHE
+                .lock()
+                .unwrap()
+                .insert(hostport.to_string(), ctrl.clone());
+            return Ok(ctrl);
+        }
     }
     Err("未发现 DLNA 服务器（SSDP 无响应，常见端口探测失败）".into())
 }
@@ -1365,12 +1492,13 @@ fn ssdp_find(hostport: &str, window_ms: u64) -> Result<Option<String>, String> {
             Ok((n, _from)) => {
                 let text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                 if (text.contains("contentdirectory") || text.contains("mediaserver"))
-                    && let Some(i) = text.find("location:") {
-                        let loc = text[i + 9..].lines().next().unwrap_or("").trim();
-                        if !loc.is_empty() {
-                            locations.push(loc.to_string());
-                        }
+                    && let Some(i) = text.find("location:")
+                {
+                    let loc = text[i + 9..].lines().next().unwrap_or("").trim();
+                    if !loc.is_empty() {
+                        locations.push(loc.to_string());
                     }
+                }
             }
             Err(_) => continue,
         }
@@ -1380,14 +1508,17 @@ fn ssdp_find(hostport: &str, window_ms: u64) -> Result<Option<String>, String> {
     for loc in &locations {
         // 按 IP 过滤
         if let Ok(u) = parse_url(loc)
-            && u.host != ip && !ip.is_empty() {
-                continue;
-            }
+            && u.host != ip
+            && !ip.is_empty()
+        {
+            continue;
+        }
         if let Ok(resp) = http_request("GET", loc, &[], b"", None)
             && resp.status == 200
-                && let Some(ctrl) = parse_device_desc(&resp.text(), loc) {
-                    return Ok(Some(ctrl));
-                }
+            && let Some(ctrl) = parse_device_desc(&resp.text(), loc)
+        {
+            return Ok(Some(ctrl));
+        }
     }
     Ok(None)
 }
@@ -1442,7 +1573,13 @@ fn dlna_soap(control: &str, objid: &str, flag: &str, count: u32) -> Result<Strin
     let resp = http_request(
         "POST",
         control,
-        &[("SOAPACTION", "\"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\""), ("Content-Type", "text/xml; charset=\"utf-8\"")],
+        &[
+            (
+                "SOAPACTION",
+                "\"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\"",
+            ),
+            ("Content-Type", "text/xml; charset=\"utf-8\""),
+        ],
         body.as_bytes(),
         None,
     )?;
@@ -1478,8 +1615,16 @@ fn parse_didl(didl: &str, hostport: &str) -> Vec<RawEntry> {
             .filter_map(|r| xml_attr(r, "size"))
             .find_map(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        let ext = if is_dir { String::new() } else { fs::ext_of(&name) };
-        let category = if is_dir { CAT_FOLDER } else { fs::category_for_ext(&ext) };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            fs::ext_of(&name)
+        };
+        let category = if is_dir {
+            CAT_FOLDER
+        } else {
+            fs::category_for_ext(&ext)
+        };
         out.push(RawEntry {
             path: format!("dlna://{hostport}/{id}"),
             name,
@@ -1520,8 +1665,14 @@ mod tests {
     #[test]
     fn test_host_key() {
         assert_eq!(host_key(r"\\NAS\media"), r"\\nas");
-        assert_eq!(host_key("ftp://192.168.1.16/public/x"), "ftp://192.168.1.16");
-        assert_eq!(host_key("https://192.168.1.16:5006/d/"), "https://192.168.1.16:5006");
+        assert_eq!(
+            host_key("ftp://192.168.1.16/public/x"),
+            "ftp://192.168.1.16"
+        );
+        assert_eq!(
+            host_key("https://192.168.1.16:5006/d/"),
+            "https://192.168.1.16:5006"
+        );
         assert_eq!(host_key("dlna://192.168.1.16"), "dlna://192.168.1.16");
     }
 
@@ -1534,7 +1685,10 @@ mod tests {
         assert_eq!(parent_url("ftp://h:21/a/b"), Some("ftp://h:21/a".into()));
         assert_eq!(parent_url("ftp://h:21/a"), Some("ftp://h:21".into()));
         assert_eq!(parent_url("ftp://h:21/"), None);
-        assert_eq!(parent_url("https://h:5006/d/e/"), Some("https://h:5006/d".into()));
+        assert_eq!(
+            parent_url("https://h:5006/d/e/"),
+            Some("https://h:5006/d".into())
+        );
     }
 
     #[test]
@@ -1556,7 +1710,10 @@ mod tests {
         assert_eq!(display_label("ftp://192.168.1.16:21/public"), "public");
         assert_eq!(display_label("ftp://192.168.1.16:21/"), "192.168.1.16:21");
         assert_eq!(display_label(r"\\h\share"), "share");
-        assert_eq!(display_label("dlna://192.168.1.16:8200"), "DLNA 192.168.1.16:8200");
+        assert_eq!(
+            display_label("dlna://192.168.1.16:8200"),
+            "DLNA 192.168.1.16:8200"
+        );
     }
 
     #[test]
@@ -1583,7 +1740,8 @@ mod tests {
         assert_eq!(xml_child(t, "displayname").unwrap(), "a");
         assert!(xml_child(t, "missing").is_none());
         // 无前缀 + 嵌套其他标签
-        let t2 = r#"<container id="1"><dc:title>Music</dc:title><upnp:class>x</upnp:class></container>"#;
+        let t2 =
+            r#"<container id="1"><dc:title>Music</dc:title><upnp:class>x</upnp:class></container>"#;
         assert_eq!(xml_child(t2, "title").unwrap(), "Music");
     }
 
@@ -1597,7 +1755,10 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(xml_attr(&items[0], "id").unwrap(), "9");
         assert_eq!(
-            xml_blocks(&items[0], "res").iter().find_map(|r| xml_attr(r, "size")).unwrap(),
+            xml_blocks(&items[0], "res")
+                .iter()
+                .find_map(|r| xml_attr(r, "size"))
+                .unwrap(),
             "1234"
         );
     }
@@ -1709,7 +1870,11 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
     fn live_smb_shares() {
         let cred = live_cred();
         let v = smb_list(r"\\192.168.1.16", Some(&cred)).expect("SMB 共享枚举失败");
-        println!("SMB 共享 {} 个：{:?}", v.len(), v.iter().map(|e| e.name.clone()).collect::<Vec<_>>());
+        println!(
+            "SMB 共享 {} 个：{:?}",
+            v.len(),
+            v.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        );
         assert!(!v.is_empty());
     }
 
@@ -1732,7 +1897,12 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
         let v = ftp_list("ftp://192.168.1.16:21/", Some(&cred)).expect("FTP 列目录失败");
         println!("FTP 根目录 {} 项：", v.len());
         for e in v.iter().take(12) {
-            println!("  {} {} ({})", if e.is_dir { "[D]" } else { "[F]" }, e.name, e.path);
+            println!(
+                "  {} {} ({})",
+                if e.is_dir { "[D]" } else { "[F]" },
+                e.name,
+                e.path
+            );
         }
         assert!(!v.is_empty());
         // 子目录导航
@@ -1748,7 +1918,12 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
         let v = dav_list("https://192.168.1.16:5006/", Some(&cred)).expect("WebDAV 列目录失败");
         println!("WebDAV 根 {} 项：", v.len());
         for e in v.iter().take(12) {
-            println!("  {} {} ({})", if e.is_dir { "[D]" } else { "[F]" }, e.name, e.path);
+            println!(
+                "  {} {} ({})",
+                if e.is_dir { "[D]" } else { "[F]" },
+                e.name,
+                e.path
+            );
         }
         assert!(!v.is_empty());
     }
@@ -1768,7 +1943,12 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
         let v = dlna_list("dlna://192.168.1.16:8200").expect("DLNA 浏览失败");
         println!("DLNA 根 {} 项：", v.len());
         for e in &v {
-            println!("  {} {} ({})", if e.is_dir { "[D]" } else { "[F]" }, e.name, e.path);
+            println!(
+                "  {} {} ({})",
+                if e.is_dir { "[D]" } else { "[F]" },
+                e.name,
+                e.path
+            );
         }
         assert!(!v.is_empty());
         // 进入子容器
@@ -1799,4 +1979,3 @@ d---------   1 1000     1001                0 Nov 10 12:51 SMB\r\n\
         assert!(ctrl.contains("ContentDirectory"));
     }
 }
-

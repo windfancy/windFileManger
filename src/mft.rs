@@ -27,11 +27,13 @@ mod win {
         CloseHandle, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     };
     pub use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetVolumeInformationW, ReadFile, SetFilePointerEx, FILE_BEGIN,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_BEGIN, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationW,
+        OPEN_EXISTING, ReadFile, SetFilePointerEx,
     };
     pub use windows_sys::Win32::System::IO::DeviceIoControl;
-    pub use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
+    pub use windows_sys::Win32::System::Ioctl::{
+        FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER,
+    };
 }
 
 fn wide0(s: &str) -> Vec<u16> {
@@ -54,11 +56,7 @@ pub fn volume_serial(root: &str) -> Option<u32> {
             0,
         )
     };
-    if ok != 0 {
-        Some(serial)
-    } else {
-        None
-    }
+    if ok != 0 { Some(serial) } else { None }
 }
 
 /// 文件时间（100ns 自 1601-01-01）→ unix 秒
@@ -112,7 +110,8 @@ pub fn enum_mft(root: &str) -> Option<Vec<RawEntry>> {
     }
     let bprs = vdb.BytesPerFileRecordSegment as u64;
     let sect = vdb.BytesPerSector as u64;
-    if bprs == 0 || bprs > 4096 || !bprs.is_power_of_two() || sect < 512 || !sect.is_power_of_two() {
+    if bprs == 0 || bprs > 4096 || !bprs.is_power_of_two() || sect < 512 || !sect.is_power_of_two()
+    {
         crate::flog!("[MFT] {root} 非法记录尺寸 bprs={bprs} sect={sect}");
         unsafe { win::CloseHandle(h) };
         return None;
@@ -179,13 +178,23 @@ pub fn enum_mft(root: &str) -> Option<Vec<RawEntry>> {
         rec_no += count;
     }
     unsafe { win::CloseHandle(h) };
-    crate::flog!("[MFT] {root} 直读完成：{} 条目，耗时 {:?}", out.len(), t0.elapsed());
+    crate::flog!(
+        "[MFT] {root} 直读完成：{} 条目，耗时 {:?}",
+        out.len(),
+        t0.elapsed()
+    );
     if out.is_empty() { None } else { Some(out) }
 }
 
 /// 卷设备对齐读（offset 与长度都必须落在扇区边界；内部用 tmp 缓冲做对齐搬运）。
 /// 失败时返回 Win32 错误码供诊断日志使用。
-fn read_aligned(h: win::HANDLE, off: u64, out: &mut [u8], tmp: &mut [u8], sect: u64) -> Result<(), u32> {
+fn read_aligned(
+    h: win::HANDLE,
+    off: u64,
+    out: &mut [u8],
+    tmp: &mut [u8],
+    sect: u64,
+) -> Result<(), u32> {
     let a_off = off / sect * sect;
     let delta = (off - a_off) as usize;
     let a_len = (delta + out.len()).div_ceil(sect as usize) * sect as usize;
@@ -393,9 +402,7 @@ fn parse_record(buf: &mut [u8], rec_no: u64) -> Option<RawEntry> {
     }
     let rd16 = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]);
     let rd32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-    let rd64 = |o: usize| {
-        u64::from_le_bytes(buf[o..o + 8].try_into().unwrap())
-    };
+    let rd64 = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
     let flags = rd16(0x16);
     if flags & 0x01 == 0 {
         return None; // 未使用
@@ -439,7 +446,8 @@ fn parse_record(buf: &mut [u8], rec_no: u64) -> Option<RawEntry> {
                 let ft = rd64(voff + 0x10) as i64;
                 let nlen = buf[voff + 0x40] as usize;
                 let ns = buf[voff + 0x41];
-                if nlen > 0 && (voff + 0x42 + nlen * 2) <= voff + vlen
+                if nlen > 0
+                    && (voff + 0x42 + nlen * 2) <= voff + vlen
                     && let Some(name) = utf16_bytes(&buf[voff + 0x42..voff + 0x42 + nlen * 2])
                 {
                     let r = ns_rank(ns);
@@ -522,10 +530,7 @@ mod tests {
 
     /// 构造驻留 $FILE_NAME 属性
     fn attr_file_name(parent: u64, mtime: i64, ns: u8, name: &str) -> Vec<u8> {
-        let name_u16: Vec<u8> = name
-            .encode_utf16()
-            .flat_map(|u| u.to_le_bytes())
-            .collect();
+        let name_u16: Vec<u8> = name.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         // 真实 $FILE_NAME 布局：固定头 0x42 字节（parent/4×时间戳/2×大小/flags/EAs/
         // 名字长度@0x40/命名空间@0x41），名字自 0x42 起
         let mut v = vec![0u8; 0x42 + name_u16.len()];
@@ -607,7 +612,9 @@ mod tests {
     #[test]
     fn test_extract_extents_fragment_negative_delta() {
         // run1: lsz=2,osz=2 → len 10 簇，LCN 1000；run2: len 5 簇，delta=-15 → LCN 985
-        let runs = [0x22, 0x0A, 0x00, 0xE8, 0x03, 0x22, 0x05, 0x00, 0xF1, 0xFF, 0x00];
+        let runs = [
+            0x22, 0x0A, 0x00, 0xE8, 0x03, 0x22, 0x05, 0x00, 0xF1, 0xFF, 0x00,
+        ];
         let mut attrs = attr_data_runs(&runs, 15 * 4096);
         attrs.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         let mut b = build_record(0, 0x0001, 0, &attrs);
@@ -697,6 +704,9 @@ mod tests {
     #[test]
     fn test_filetime_to_unix() {
         assert_eq!(filetime_to_unix(11_644_473_600 * 10_000_000), 0);
-        assert_eq!(filetime_to_unix(11_644_473_600 * 10_000_000 + 10_000_000), 1);
+        assert_eq!(
+            filetime_to_unix(11_644_473_600 * 10_000_000 + 10_000_000),
+            1
+        );
     }
 }

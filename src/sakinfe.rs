@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use windsakinfe::algo::hash::{Algo, Hasher};
 use windsakinfe::archive::tar::{self, TarInput};
 use windsakinfe::archive::zip::ZipWriter;
-use windsakinfe::archive::{safe_join, AnyArchive, Entry};
+use windsakinfe::archive::{AnyArchive, Entry, safe_join};
 use windsakinfe::util::{self, Civil};
 
 /// 递归深度上限（超深树防栈溢出，与 tasks.rs 同一铁律）
@@ -30,11 +30,20 @@ struct CollectItem {
 }
 
 fn civil_of(p: &Path) -> Option<Civil> {
-    fs::metadata(p).ok()?.modified().ok().map(util::system_time_to_local)
+    fs::metadata(p)
+        .ok()?
+        .modified()
+        .ok()
+        .map(util::system_time_to_local)
 }
 
 /// 展开目录内容（递归，名称带前缀）。跳过 symlink/junction（防环）。
-fn collect_children(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<CollectItem>) -> std::io::Result<()> {
+fn collect_children(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<CollectItem>,
+) -> std::io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(std::io::Error::other("目录嵌套过深（>64 层），已截断"));
     }
@@ -129,14 +138,19 @@ pub fn pack_targz(paths: &[PathBuf], out_path: &Path) -> std::io::Result<(usize,
 
     let mut inputs: Vec<TarInput> = Vec::with_capacity(items.len());
     for it in &items {
-        let data = if it.is_dir { Vec::new() } else { fs::read(&it.path)? };
+        let data = if it.is_dir {
+            Vec::new()
+        } else {
+            fs::read(&it.path)?
+        };
         inputs.push(TarInput {
             name: it.name.clone(),
             data,
             is_dir: it.is_dir,
-            mtime: it.mtime.as_ref().map_or(0, |c| {
-                util::local_to_unix_secs(c).max(0) as u64
-            }),
+            mtime: it
+                .mtime
+                .as_ref()
+                .map_or(0, |c| util::local_to_unix_secs(c).max(0) as u64),
             mode: if it.is_dir { 0o755 } else { 0o644 },
         });
     }
@@ -156,7 +170,10 @@ pub fn pack_targz(paths: &[PathBuf], out_path: &Path) -> std::io::Result<(usize,
 /// **RAR 明确排除**：windSAkinfe 对 rar 只能解析条目清单、无法解出内容，
 /// 放进支持列表只会误导用户（点击后必失败）。
 pub fn is_archive(p: &Path) -> bool {
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     if ext == "rar" {
         return false;
     }
@@ -248,11 +265,7 @@ pub fn extract_smart(archive_path: &Path, dest_parent: &Path) -> std::io::Result
 }
 
 /// 把已打开的归档条目写入 dest（内部共用）。
-fn extract_opened(
-    arch: &AnyArchive,
-    entries: &[Entry],
-    dest: &Path,
-) -> std::io::Result<usize> {
+fn extract_opened(arch: &AnyArchive, entries: &[Entry], dest: &Path) -> std::io::Result<usize> {
     let mut count = 0usize;
     for (idx, e) in entries.iter().enumerate() {
         let dest = safe_join(dest, &e.name)
@@ -467,7 +480,9 @@ fn sha256_hex(path: &Path) -> std::io::Result<String> {
 }
 
 fn file_name_str(p: &Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -518,7 +533,10 @@ mod tests {
         let cnt = extract_any(&arc, &dst).unwrap();
         assert_eq!(cnt, 2);
         let inner = dst.join(src.file_name().unwrap());
-        assert_eq!(fs::read_to_string(inner.join("a.txt")).unwrap(), "hello zip");
+        assert_eq!(
+            fs::read_to_string(inner.join("a.txt")).unwrap(),
+            "hello zip"
+        );
         assert_eq!(
             fs::read_to_string(inner.join("sub").join("b.txt")).unwrap(),
             "nested"
@@ -555,7 +573,10 @@ mod tests {
         fs::write(&f, b"abc").unwrap();
         let s = hash_file_all(&f).unwrap();
         // 已知值校验：SHA-256("abc")
-        assert!(s.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "{s}");
+        assert!(
+            s.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            "{s}"
+        );
         // MD5("abc")
         assert!(s.contains("900150983cd24fb0d6963f7d28e17f72"), "{s}");
         // CRC32("abc")
@@ -624,13 +645,19 @@ mod tests {
     use std::collections::HashSet;
 
     fn names_of(d: &Path) -> HashSet<String> {
-        fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+        fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
     fn test_render_batch_seq() {
         let d = tmp_dir("rb1");
-        let p: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| d.join(n)).collect();
+        let p: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|n| d.join(n))
+            .collect();
         for f in &p {
             fs::write(f, "x").unwrap();
         }
@@ -687,12 +714,22 @@ mod tests {
         fs::write(&f2, "2").unwrap();
         fs::write(d.join("001"), "占用").unwrap(); // 目标已存在
         let items = vec![
-            RenameItem { path: f1.clone(), new_name: "001".into() }, // 冲突 → skip
-            RenameItem { path: f2.clone(), new_name: "002".into() }, // 成功
+            RenameItem {
+                path: f1.clone(),
+                new_name: "001".into(),
+            }, // 冲突 → skip
+            RenameItem {
+                path: f2.clone(),
+                new_name: "002".into(),
+            }, // 成功
         ];
         let o = batch_rename(&items);
         assert_eq!((o.ok, o.skipped, o.failed), (1, 1, 0), "{o:?}");
-        assert_eq!(fs::read_to_string(d.join("001")).unwrap(), "占用", "绝不覆盖");
+        assert_eq!(
+            fs::read_to_string(d.join("001")).unwrap(),
+            "占用",
+            "绝不覆盖"
+        );
         assert!(d.join("002").is_file());
         let _ = fs::remove_dir_all(&d);
     }
@@ -703,10 +740,16 @@ mod tests {
         let dir1 = d.join("docs");
         fs::create_dir_all(dir1.join("inner")).unwrap();
         fs::write(dir1.join("inner/f.txt"), "x").unwrap();
-        let items = vec![RenameItem { path: dir1, new_name: "docs2026".into() }];
+        let items = vec![RenameItem {
+            path: dir1,
+            new_name: "docs2026".into(),
+        }];
         let o = batch_rename(&items);
         assert_eq!(o.ok, 1);
-        assert!(d.join("docs2026/inner/f.txt").is_file(), "目录改名后内容不受影响");
+        assert!(
+            d.join("docs2026/inner/f.txt").is_file(),
+            "目录改名后内容不受影响"
+        );
         let _ = fs::remove_dir_all(&d);
     }
 

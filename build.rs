@@ -44,18 +44,26 @@ fn main() {
 
     res.set_icon("assets/app.ico");
     res.set("ProductName", "windFileManger");
-    res.set("FileDescription", "windFileManger —— 平铺式导航的轻量文件管理器");
+    res.set(
+        "FileDescription",
+        "windFileManger —— 平铺式导航的轻量文件管理器",
+    );
     res.set("OriginalFilename", "windFileManger.exe");
     res.set_language(0x0804); // 简体中文
     if let Err(e) = res.compile() {
-        println!("cargo:warning=未能编译 Windows 图标资源（程序仍可正常运行，仅 exe 文件图标缺失）：{e}");
+        println!(
+            "cargo:warning=未能编译 Windows 图标资源（程序仍可正常运行，仅 exe 文件图标缺失）：{e}"
+        );
     }
 }
 
 /// 在 Windows SDK 的 bin 目录里挑版本号最高的 `rc.exe`（架构跟随编译目标）。
 fn find_rc() -> Option<std::path::PathBuf> {
     let root = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default().as_str() {
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH")
+        .unwrap_or_default()
+        .as_str()
+    {
         "x86" => "x86",
         "aarch64" => "arm64",
         _ => "x64",

@@ -84,10 +84,16 @@ struct AppState {
 
 impl AppState {
     fn active_tab(&self) -> &Tab {
-        self.tabs.iter().find(|t| t.id == self.active).expect("active tab exists")
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .expect("active tab exists")
     }
     fn active_tab_mut(&mut self) -> &mut Tab {
-        self.tabs.iter_mut().find(|t| t.id == self.active).expect("active tab exists")
+        self.tabs
+            .iter_mut()
+            .find(|t| t.id == self.active)
+            .expect("active tab exists")
     }
 }
 
@@ -109,7 +115,10 @@ fn cred_for(url: &str) -> Option<remote::Cred> {
         .remotes
         .iter()
         .find(|r| !r.user.is_empty() && remote::host_key(&r.url) == want)
-        .map(|r| remote::Cred { user: r.user.clone(), pass: r.pass.clone() })
+        .map(|r| remote::Cred {
+            user: r.user.clone(),
+            pass: r.pass.clone(),
+        })
 }
 
 /// 当前标签是否为纯远程（非 SMB UNC）目录：SMB 走系统 FS 多数写操作天然可用，
@@ -251,7 +260,8 @@ fn restore_tab_search(s: &RefCell<AppState>, l: &Logic) {
 }
 
 /// 清空目录视图与搜索视图的全部选中态（退出多选模式时调用）
-fn clear_all_selections(app: &AppWindow) {    let l = app.global::<Logic>();
+fn clear_all_selections(app: &AppWindow) {
+    let l = app.global::<Logic>();
     let stl = st_global();
     {
         let mut s = stl.borrow_mut();
@@ -296,9 +306,16 @@ fn push_hits_to_ui(weak: slint::Weak<AppWindow>, hits: Vec<instant::Hit>, sgen: 
         let rows: Vec<EntryData> = hits
             .into_iter()
             .map(|h| {
-                let ext = if h.dir { String::new() } else { fs::ext_of(&h.name) };
-                let category =
-                    if h.dir { fs::CAT_FOLDER } else { fs::category_for_ext(&ext) };
+                let ext = if h.dir {
+                    String::new()
+                } else {
+                    fs::ext_of(&h.name)
+                };
+                let category = if h.dir {
+                    fs::CAT_FOLDER
+                } else {
+                    fs::category_for_ext(&ext)
+                };
                 let (size_str, dir_size) = if h.dir {
                     ("--".to_string(), -1.0)
                 } else {
@@ -344,7 +361,6 @@ fn search_done_ui(weak: slint::Weak<AppWindow>) {
     .ok();
 }
 
-
 /// 成功提示（绿色 toast，同 3 秒消失）
 fn show_toast(app: &AppWindow, msg: String) {
     let l = app.global::<Logic>();
@@ -371,8 +387,8 @@ fn show_toast(app: &AppWindow, msg: String) {
 fn force_resizable() {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
-        SWP_NOZORDER, WS_MAXIMIZEBOX, WS_THICKFRAME,
+        FindWindowW, GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOZORDER, SetWindowLongW,
+        SetWindowPos, WS_MAXIMIZEBOX, WS_THICKFRAME,
     };
     let title: Vec<u16> = "windFileManger\0".encode_utf16().collect();
     let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
@@ -381,9 +397,21 @@ fn force_resizable() {
     }
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
-        SetWindowLongW(hwnd, GWL_STYLE, style | (WS_THICKFRAME | WS_MAXIMIZEBOX) as i32);
+        SetWindowLongW(
+            hwnd,
+            GWL_STYLE,
+            style | (WS_THICKFRAME | WS_MAXIMIZEBOX) as i32,
+        );
         // 通知系统重算非客户区
-        SetWindowPos(hwnd, 0 as HWND, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOZORDER | 0x0001 | 0x0002);
+        SetWindowPos(
+            hwnd,
+            0 as HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOZORDER | 0x0001 | 0x0002,
+        );
     }
 }
 
@@ -400,7 +428,7 @@ fn is_admin() -> bool {
 fn relaunch_as_admin_if_requested() -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, SW_SHOWNORMAL, MessageBoxW,
+        IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW, SW_SHOWNORMAL,
     };
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -447,11 +475,10 @@ fn relaunch_as_admin_if_requested() -> bool {
 /// 跟随系统：读「应用主题」注册表（AppsUseLightTheme：0 = 深色）
 #[cfg(windows)]
 fn sys_prefers_dark() -> bool {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
-    };
-    let subkey: Vec<u16> =
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0".encode_utf16().collect();
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
     let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
     let mut data: u32 = 1;
     let mut size = 4u32;
@@ -519,7 +546,11 @@ fn main() {
         tabs_model: Rc::new(VecModel::default()),
         side_model: Rc::new(VecModel::default()),
         crumbs_model: Rc::new(VecModel::default()),
-        tabs: tabs_init.iter().enumerate().map(|(i, p)| Tab::new(i + 1, p.clone())).collect(),
+        tabs: tabs_init
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Tab::new(i + 1, p.clone()))
+            .collect(),
         next_tab_id: tabs_init.len() + 1,
         active: active_init + 1,
         entries: Vec::new(),
@@ -542,7 +573,12 @@ fn main() {
     logic.set_crumbs(ModelRc::from(Rc::clone(&st.borrow().crumbs_model)));
     let (sort_by, sort_asc, grid_view, show_hidden) = {
         let s = st.borrow();
-        (s.cfg.sort_by, s.cfg.sort_asc, s.cfg.grid_view, s.cfg.show_hidden)
+        (
+            s.cfg.sort_by,
+            s.cfg.sort_asc,
+            s.cfg.grid_view,
+            s.cfg.show_hidden,
+        )
     };
     logic.set_sort_by(sort_by);
     logic.set_sort_asc(sort_asc);
@@ -558,7 +594,12 @@ fn main() {
         logic.set_settings_theme(s.cfg.theme);
         logic.set_settings_admin(s.cfg.admin_prompt);
         logic.set_hk_focus_search(
-            s.cfg.hotkeys.get("focus-search").cloned().unwrap_or_default().into(),
+            s.cfg
+                .hotkeys
+                .get("focus-search")
+                .cloned()
+                .unwrap_or_default()
+                .into(),
         );
     }
     rebuild_hotkey_rows(&app);
@@ -620,7 +661,9 @@ fn main() {
             .borrow()
             .entries
             .chunks(GRID_COLS)
-            .map(|c| GridRow { items: ModelRc::new(VecModel::from(c.to_vec())) })
+            .map(|c| GridRow {
+                items: ModelRc::new(VecModel::from(c.to_vec())),
+            })
             .collect();
         st.borrow().grid_model.set_vec(grid);
     }
@@ -649,20 +692,55 @@ fn main() {
             })
             .collect();
         st.borrow().tabs_model.set_vec(rows);
-        let path = st.borrow().active_tab().current().to_string_lossy().into_owned();
+        let path = st
+            .borrow()
+            .active_tab()
+            .current()
+            .to_string_lossy()
+            .into_owned();
         app.global::<Logic>().set_current_path(path.into());
     }
 
     fn rebuild_side(st: &RefCell<AppState>) {
         let mut rows: Vec<SideItem> = Vec::new();
-        rows.push(SideItem { kind: 3, label: "快速访问".into(), path: "".into(), free: 0.0, total: 0.0 });
+        rows.push(SideItem {
+            kind: 3,
+            label: "快速访问".into(),
+            path: "".into(),
+            free: 0.0,
+            total: 0.0,
+        });
         for (label, path) in fs::quick_access() {
-            rows.push(SideItem { kind: 0, label: label.into(), path: path.into(), free: 0.0, total: 0.0 });
+            rows.push(SideItem {
+                kind: 0,
+                label: label.into(),
+                path: path.into(),
+                free: 0.0,
+                total: 0.0,
+            });
         }
         // shell 虚拟位置：经系统资源管理器打开
-        rows.push(SideItem { kind: 0, label: "应用程序".into(), path: "shell:AppsFolder".into(), free: 0.0, total: 0.0 });
-        rows.push(SideItem { kind: 0, label: "回收站".into(), path: "shell:RecycleBinFolder".into(), free: 0.0, total: 0.0 });
-        rows.push(SideItem { kind: 3, label: "此电脑".into(), path: "".into(), free: 0.0, total: 0.0 });
+        rows.push(SideItem {
+            kind: 0,
+            label: "应用程序".into(),
+            path: "shell:AppsFolder".into(),
+            free: 0.0,
+            total: 0.0,
+        });
+        rows.push(SideItem {
+            kind: 0,
+            label: "回收站".into(),
+            path: "shell:RecycleBinFolder".into(),
+            free: 0.0,
+            total: 0.0,
+        });
+        rows.push(SideItem {
+            kind: 3,
+            label: "此电脑".into(),
+            path: "".into(),
+            free: 0.0,
+            total: 0.0,
+        });
         for d in fs::list_drives() {
             rows.push(SideItem {
                 kind: 1,
@@ -672,15 +750,33 @@ fn main() {
                 total: d.total as f32,
             });
         }
-        rows.push(SideItem { kind: 3, label: "收藏夹".into(), path: "".into(), free: 0.0, total: 0.0 });
+        rows.push(SideItem {
+            kind: 3,
+            label: "收藏夹".into(),
+            path: "".into(),
+            free: 0.0,
+            total: 0.0,
+        });
         for f in st.borrow().cfg.favorites.iter() {
             let label = std::path::Path::new(f)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| f.clone());
-            rows.push(SideItem { kind: 2, label: label.into(), path: f.clone().into(), free: 0.0, total: 0.0 });
+            rows.push(SideItem {
+                kind: 2,
+                label: label.into(),
+                path: f.clone().into(),
+                free: 0.0,
+                total: 0.0,
+            });
         }
-        rows.push(SideItem { kind: 3, label: "远程访问".into(), path: "".into(), free: 0.0, total: 0.0 });
+        rows.push(SideItem {
+            kind: 3,
+            label: "远程访问".into(),
+            path: "".into(),
+            free: 0.0,
+            total: 0.0,
+        });
         for r in st.borrow().cfg.remotes.iter() {
             // kind 必须 < 3 才会渲染为可点击的 SideRow（>=3 是纯文本段头，无 TouchArea）
             rows.push(SideItem {
@@ -695,7 +791,12 @@ fn main() {
     }
 
     fn rebuild_crumbs(st: &RefCell<AppState>, app: &AppWindow) {
-        let path = st.borrow().active_tab().current().to_string_lossy().into_owned();
+        let path = st
+            .borrow()
+            .active_tab()
+            .current()
+            .to_string_lossy()
+            .into_owned();
         let parts: Vec<(String, String)> = if remote::is_remote(&path) {
             remote::crumbs_for(&path)
         } else {
@@ -703,7 +804,10 @@ fn main() {
         };
         let rows: Vec<Crumb> = parts
             .into_iter()
-            .map(|(label, p)| Crumb { label: label.into(), path: p.into() })
+            .map(|(label, p)| Crumb {
+                label: label.into(),
+                path: p.into(),
+            })
             .collect();
         st.borrow().crumbs_model.set_vec(rows);
         app.global::<Logic>().set_current_path(path.into());
@@ -745,10 +849,7 @@ fn main() {
                 let model = logic.get_entries();
                 let n = model.row_count();
                 for i in 0..n {
-                    if let Some(e) = model
-                        .row_data(i)
-                        .filter(|e| e.path == path_model)
-                    {
+                    if let Some(e) = model.row_data(i).filter(|e| e.path == path_model) {
                         let mut ne = e.clone();
                         ne.dir_size = size as f32;
                         ne.size_str = SharedString::from(fs::format_size(size as u64));
@@ -794,7 +895,11 @@ fn main() {
         }
         let path_str = path.to_string_lossy().into_owned();
         let path_remote = remote::is_remote(&path_str);
-        let cred = if path_remote { cred_for(&path_str) } else { None };
+        let cred = if path_remote {
+            cred_for(&path_str)
+        } else {
+            None
+        };
         let weak = app.as_weak();
         std::thread::spawn(move || {
             let res: Result<Vec<fs::RawEntry>, String> = if path_remote {
@@ -821,7 +926,8 @@ fn main() {
                 };
                 let mut raw = raw;
                 fs::sort_entries(&mut raw, sort_by, sort_asc);
-                let mut entries: Vec<EntryData> = raw.into_iter().map(|r| make_entry(r, -1.0)).collect();
+                let mut entries: Vec<EntryData> =
+                    raw.into_iter().map(|r| make_entry(r, -1.0)).collect();
                 if !path_remote {
                     apply_size_cache(&mut entries, &st.borrow().sizes);
                 }
@@ -889,7 +995,10 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(2);
         if sel.len() < min_sel {
-            show_error(app, "请先按住 Ctrl 多选至少 2 个条目（单条请用「重命名」）".into());
+            show_error(
+                app,
+                "请先按住 Ctrl 多选至少 2 个条目（单条请用「重命名」）".into(),
+            );
             return;
         }
         let l = app.global::<Logic>();
@@ -903,7 +1012,8 @@ fn main() {
     }
 
     /// 批量重命名实时预览：渲染选中集合 → 填充 batch-rows / batch-error。
-    fn run_batch_preview(app: &AppWindow, tpl: &str, start_str: &str) {        let l = app.global::<Logic>();
+    fn run_batch_preview(app: &AppWindow, tpl: &str, start_str: &str) {
+        let l = app.global::<Logic>();
         let start = match start_str.trim().parse::<u64>() {
             Ok(v) => {
                 if l.get_batch_error() == "起始序号无效，按 1 处理" {
@@ -942,7 +1052,9 @@ fn main() {
             }
             Err(e) => {
                 l.set_batch_error(e.into());
-                l.set_batch_rows(ModelRc::from(Rc::new(VecModel::<BatchRow>::from(Vec::new()))));
+                l.set_batch_rows(ModelRc::from(Rc::new(VecModel::<BatchRow>::from(
+                    Vec::new(),
+                ))));
                 l.set_batch_has_conflict(true);
             }
         }
@@ -1045,7 +1157,11 @@ fn main() {
                     Ok((n, size)) => {
                         show_toast(
                             &w,
-                            format!("已打包 {n} 项（{}）→ {}", fs::format_size(size), out.display()),
+                            format!(
+                                "已打包 {n} 项（{}）→ {}",
+                                fs::format_size(size),
+                                out.display()
+                            ),
                         );
                         list_current(&w, true);
                     }
@@ -1113,7 +1229,11 @@ fn main() {
                 } else {
                     fs::category_label(category).to_string()
                 },
-                if is_dir { "--".to_string() } else { fs::format_size(size as u64) },
+                if is_dir {
+                    "--".to_string()
+                } else {
+                    fs::format_size(size as u64)
+                },
             );
             let kind = d.kind;
             let text = d.text;
@@ -1143,7 +1263,7 @@ fn main() {
             let app = app2.unwrap();
             let moved = {
                 let stl = st_global();
-            let mut s = stl.borrow_mut();
+                let mut s = stl.borrow_mut();
                 let t = s.active_tab_mut();
                 if t.hpos > 0 {
                     t.hpos -= 1;
@@ -1163,7 +1283,7 @@ fn main() {
             let app = app2.unwrap();
             let moved = {
                 let stl = st_global();
-            let mut s = stl.borrow_mut();
+                let mut s = stl.borrow_mut();
                 let t = s.active_tab_mut();
                 if t.hpos + 1 < t.history.len() {
                     t.hpos += 1;
@@ -1180,7 +1300,14 @@ fn main() {
     {
         let app2 = app.as_weak();
         logic.on_nav_up(move || {
-            eprintln!("[DBG] nav-up fired, cur={}", st_global().borrow().active_tab().current().to_string_lossy());
+            eprintln!(
+                "[DBG] nav-up fired, cur={}",
+                st_global()
+                    .borrow()
+                    .active_tab()
+                    .current()
+                    .to_string_lossy()
+            );
             let app = app2.unwrap();
             let cur = st_global()
                 .borrow()
@@ -1211,10 +1338,7 @@ fn main() {
             let parent_path = {
                 let stl = st_global();
                 let s = stl.borrow();
-                s.active_tab()
-                    .current()
-                    .parent()
-                    .map(|p| p.to_path_buf())
+                s.active_tab().current().parent().map(|p| p.to_path_buf())
             };
             if let Some(p) = parent_path {
                 navigate(&app, p);
@@ -1441,7 +1565,9 @@ fn main() {
                 let sm = st_global().borrow().search_model.clone();
                 let mut clicked: Option<EntryData> = None;
                 for i in 0..sm.row_count() {
-                    let Some(mut row) = sm.row_data(i) else { continue };
+                    let Some(mut row) = sm.row_data(i) else {
+                        continue;
+                    };
                     let p = row.path.to_string();
                     let old = row.selected;
                     if ctrl {
@@ -1526,7 +1652,9 @@ fn main() {
                 }
                 let mut sel = 0i32;
                 for i in 0..sm.row_count() {
-                    let Some(mut row) = sm.row_data(i) else { continue };
+                    let Some(mut row) = sm.row_data(i) else {
+                        continue;
+                    };
                     let old = row.selected;
                     row.selected = row.path.as_str() == target;
                     if row.selected != old {
@@ -1541,7 +1669,10 @@ fn main() {
                 {
                     let stl = st_global();
                     let mut s = stl.borrow_mut();
-                    let already = s.entries.iter().any(|x| x.path.as_str() == target && x.selected);
+                    let already = s
+                        .entries
+                        .iter()
+                        .any(|x| x.path.as_str() == target && x.selected);
                     if already {
                         return;
                     }
@@ -1993,7 +2124,8 @@ fn main() {
                 key: s.cfg.hotkeys.get(*name).cloned().unwrap_or_default().into(),
             })
             .collect();
-        app.global::<Logic>().set_hotkey_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+        app.global::<Logic>()
+            .set_hotkey_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
     }
 
     fn rebuild_ext_rows(app: &AppWindow) {
@@ -2010,8 +2142,12 @@ fn main() {
                 exts: f.exts.clone().into(),
             })
             .collect();
-        let labels: Vec<SharedString> =
-            s.cfg.ext_filters.iter().map(|f| f.label.clone().into()).collect();
+        let labels: Vec<SharedString> = s
+            .cfg
+            .ext_filters
+            .iter()
+            .map(|f| f.label.clone().into())
+            .collect();
         let l = app.global::<Logic>();
         l.set_ext_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
         // 下拉模型与筛选下标同步（删除项时防越界）
@@ -2215,8 +2351,10 @@ fn main() {
                 {
                     let stl = st_global();
                     let mut s = stl.borrow_mut();
-                    s.cfg.ext_filters[edit_idx as usize] =
-                        config::ExtFilter { label: label.clone(), exts: exts.clone() };
+                    s.cfg.ext_filters[edit_idx as usize] = config::ExtFilter {
+                        label: label.clone(),
+                        exts: exts.clone(),
+                    };
                     config::save(&s.cfg);
                 }
                 l.set_ext_edit_idx(-1);
@@ -2230,7 +2368,10 @@ fn main() {
             {
                 let stl = st_global();
                 let mut s = stl.borrow_mut();
-                s.cfg.ext_filters.push(config::ExtFilter { label: label.clone(), exts: exts.clone() });
+                s.cfg.ext_filters.push(config::ExtFilter {
+                    label: label.clone(),
+                    exts: exts.clone(),
+                });
                 config::save(&s.cfg);
             }
             l.set_settings_error("".into());
@@ -2255,7 +2396,9 @@ fn main() {
                 l.set_ext_edit_idx(idx);
                 l.set_settings_ext_label_input(f.label.clone().into());
                 l.set_settings_ext_input(f.exts.into());
-                l.set_settings_error(format!("正在编辑「{}」，改完点「存」（删除行不受影响）", f.label).into());
+                l.set_settings_error(
+                    format!("正在编辑「{}」，改完点「存」（删除行不受影响）", f.label).into(),
+                );
             }
         });
     }
@@ -2317,7 +2460,12 @@ fn main() {
                     let p = if mode == 0 {
                         entry.path.to_string()
                     } else {
-                        st_global().borrow().active_tab().current().to_string_lossy().into_owned()
+                        st_global()
+                            .borrow()
+                            .active_tab()
+                            .current()
+                            .to_string_lossy()
+                            .into_owned()
                     };
                     let weak = app.as_weak();
                     std::thread::spawn(move || {
@@ -2382,7 +2530,7 @@ fn main() {
                     // 收藏此文件夹
                     {
                         let stl = st_global();
-            let mut s = stl.borrow_mut();
+                        let mut s = stl.borrow_mut();
                         let p = s.active_tab().current().to_string_lossy().into_owned();
                         if !s.cfg.favorites.contains(&p) {
                             s.cfg.favorites.push(p);
@@ -2395,7 +2543,7 @@ fn main() {
                     // 移除收藏
                     {
                         let stl = st_global();
-            let mut s = stl.borrow_mut();
+                        let mut s = stl.borrow_mut();
                         s.cfg.favorites.retain(|x| x != &side_path);
                         config::save(&s.cfg);
                     }
@@ -2460,8 +2608,10 @@ fn main() {
                     if !guard_local(&app) {
                         return;
                     }
-                    let paths: Vec<PathBuf> =
-                        selected_paths().into_iter().filter(|p| p.is_file()).collect();
+                    let paths: Vec<PathBuf> = selected_paths()
+                        .into_iter()
+                        .filter(|p| p.is_file())
+                        .collect();
                     if paths.is_empty() {
                         show_error(&app, "请先多选要解压的归档文件".into());
                         return;
@@ -2578,9 +2728,17 @@ fn main() {
                                 if !copied {
                                     show_error(&w, "哈希已算出，但写入剪贴板失败".into());
                                 } else if fail > 0 {
-                                    show_error(&w, format!("已计算 {n} 个文件，其中 {fail} 个失败（明细已复制）"));
+                                    show_error(
+                                        &w,
+                                        format!(
+                                            "已计算 {n} 个文件，其中 {fail} 个失败（明细已复制）"
+                                        ),
+                                    );
                                 } else {
-                                    show_toast(&w, format!("已计算 {n} 个文件的 SHA-256 并复制到剪贴板"));
+                                    show_toast(
+                                        &w,
+                                        format!("已计算 {n} 个文件的 SHA-256 并复制到剪贴板"),
+                                    );
                                 }
                             });
                         });
@@ -2607,7 +2765,12 @@ fn main() {
                             let copied = ops::write_text_clipboard(&text).is_ok();
                             let _ = weak.upgrade_in_event_loop(move |w| {
                                 if copied {
-                                    show_toast(&w, format!("{short}（CRC32/MD5/SHA-1/SHA-256 已复制到剪贴板）"));
+                                    show_toast(
+                                        &w,
+                                        format!(
+                                            "{short}（CRC32/MD5/SHA-1/SHA-256 已复制到剪贴板）"
+                                        ),
+                                    );
                                 } else {
                                     show_error(&w, "哈希已算出，但写入剪贴板失败".into());
                                 }
@@ -2716,7 +2879,10 @@ fn main() {
             }
             let paths = selected_paths();
             if paths.is_empty() {
-                show_error(&app, "请先选中要压缩的条目（可 Ctrl 多选或开启多选模式）".into());
+                show_error(
+                    &app,
+                    "请先选中要压缩的条目（可 Ctrl 多选或开启多选模式）".into(),
+                );
                 return;
             }
             let dst_dir = {
@@ -2811,7 +2977,10 @@ fn main() {
             let items: Vec<sakinfe::RenameItem> = sel
                 .iter()
                 .zip(rows.iter())
-                .map(|(p, r)| sakinfe::RenameItem { path: p.clone(), new_name: r.new.clone() })
+                .map(|(p, r)| sakinfe::RenameItem {
+                    path: p.clone(),
+                    new_name: r.new.clone(),
+                })
                 .collect();
             let weak = app.as_weak();
             std::thread::spawn(move || {
@@ -2831,7 +3000,10 @@ fn main() {
                             ),
                         );
                     } else {
-                        show_toast(&w, format!("批量重命名完成：{} 成功 / {} 跳过", o.ok, o.skipped));
+                        show_toast(
+                            &w,
+                            format!("批量重命名完成：{} 成功 / {} 跳过", o.ok, o.skipped),
+                        );
                     }
                 });
             });
@@ -2887,7 +3059,8 @@ fn main() {
             }
             weak.upgrade_in_event_loop(move |w| {
                 eprintln!("[DBG] invoking search-commit: {pat}");
-                w.global::<Logic>().invoke_search_commit(pat.as_str().into());
+                w.global::<Logic>()
+                    .invoke_search_commit(pat.as_str().into());
                 eprintln!("[DBG] search-commit returned");
             })
             .ok();
@@ -2895,7 +3068,10 @@ fn main() {
     }
 
     // 诊断开关：WFM_DEBUG_MULTI=1 时启动 2s 后自动进入多选模式（自动化截图验证用）
-    if std::env::var("WFM_DEBUG_MULTI").map(|v| v == "1").unwrap_or(false) {
+    if std::env::var("WFM_DEBUG_MULTI")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
         let weak = app.as_weak();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -2926,8 +3102,7 @@ fn main() {
             .iter()
             .map(|t| t.current().to_string_lossy().into_owned())
             .collect();
-        cfg_final.active_tab =
-            s.tabs.iter().position(|t| t.id == s.active).unwrap_or(0);
+        cfg_final.active_tab = s.tabs.iter().position(|t| t.id == s.active).unwrap_or(0);
     }
     config::save(&cfg_final);
     // 退出时落盘搜索索引：持久化本次会话 RDC 积累的变更（强杀进程不执行，
@@ -2959,7 +3134,9 @@ fn sort_display(entries: &mut [EntryData], sort_by: i32, asc: bool) {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         }),
         _ => entries.sort_by(|a, b| {
-            dir_rank(a).cmp(&dir_rank(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            dir_rank(a)
+                .cmp(&dir_rank(b))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         }),
     }
     if !asc {

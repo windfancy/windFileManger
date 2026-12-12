@@ -22,7 +22,9 @@ pub struct StatsHandle {
 
 impl StatsHandle {
     pub fn new() -> Self {
-        Self { cancel: Mutex::new(Arc::new(AtomicBool::new(false))) }
+        Self {
+            cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+        }
     }
 
     /// 启动一轮统计。`on_result(path, size)` 在 UI 线程回调。
@@ -86,7 +88,9 @@ fn dir_size_at(dir: &Path, cancel: &AtomicBool, depth: usize) -> u64 {
         return 0;
     }
     let mut total = 0u64;
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
     for e in rd.flatten() {
         if cancel.load(Ordering::Relaxed) {
             return total;
@@ -116,12 +120,7 @@ pub const MAX_SEARCH_RESULTS: usize = 5000;
 
 /// 启动递归搜索（当前目录整棵子树，名称包含匹配，大小写不敏感）。
 /// `on_batch(names_with_paths)` 与 `on_done(cancelled)` 在 UI 线程回调。
-pub fn start_search<F, D>(
-    root: &str,
-    pattern: String,
-    on_batch: F,
-    on_done: D,
-) -> SearchHandle
+pub fn start_search<F, D>(root: &str, pattern: String, on_batch: F, on_done: D) -> SearchHandle
 where
     F: Fn(Vec<(String, String)>) + Send + 'static, // (显示名, 全路径)
     D: Fn(bool) + Send + 'static,
@@ -133,9 +132,17 @@ where
         let mut found: Vec<(String, String)> = Vec::new();
         let mut last_flush = Instant::now();
         let pat = pattern.to_lowercase();
-        walk(&root, &pat, &mut found, &mut last_flush, &cancel_local, &mut |batch| {
-            on_batch(std::mem::take(batch));
-        }, 0);
+        walk(
+            &root,
+            &pat,
+            &mut found,
+            &mut last_flush,
+            &cancel_local,
+            &mut |batch| {
+                on_batch(std::mem::take(batch));
+            },
+            0,
+        );
         // 兜底：不足一个刷屏周期的尾部结果也要送出
         if !found.is_empty() {
             on_batch(std::mem::take(&mut found));
@@ -161,10 +168,13 @@ fn walk(
     flush: &mut dyn FnMut(&mut SearchBatch),
     depth: usize,
 ) {
-    if cancel.load(Ordering::Relaxed) || found.len() >= MAX_SEARCH_RESULTS || depth > MAX_WALK_DEPTH {
+    if cancel.load(Ordering::Relaxed) || found.len() >= MAX_SEARCH_RESULTS || depth > MAX_WALK_DEPTH
+    {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut subdirs = Vec::new();
     for e in rd.flatten() {
         if cancel.load(Ordering::Relaxed) || found.len() >= MAX_SEARCH_RESULTS {
