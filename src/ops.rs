@@ -389,6 +389,45 @@ pub fn move_one(
     Ok(n)
 }
 
+/// 同名目标处理策略（一次选择对整批生效）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    /// 删掉已有目标后写入
+    Overwrite,
+    /// 目标已存在则跳过该项
+    Skip,
+    /// 生成 `name (1)` / `name (2)` …
+    Rename,
+}
+
+/// 根据策略得出本次写入的落地路径：None = 该项跳过。
+/// 冲突判定用 `Path::exists`（NTFS 大小写不敏感，已覆盖 NAME.TXT 与 name.txt 同名）；
+/// 目标存在且不是同名同类型时 Overwrite 也直接删（与 Explorer 替换语义一致）。
+pub fn resolve_dst(dst_dir: &Path, name: &str, policy: ConflictPolicy) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let dst = dst_dir.join(name);
+    if !dst.exists() {
+        return Some(dst);
+    }
+    match policy {
+        ConflictPolicy::Overwrite => Some(dst),
+        ConflictPolicy::Skip => None,
+        ConflictPolicy::Rename => Some(unique_dst(dst_dir, name)),
+    }
+}
+
+/// 覆盖前清空已有目标（文件/目录均适用；不存在视为成功）
+pub fn clear_target(p: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(p) {
+        Ok(md) if md.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// 目标重名时生成 `name (1)` / `name (2)` …
 pub fn unique_dst(dst_dir: &Path, name: &str) -> PathBuf {
     let candidate = dst_dir.join(name);
@@ -455,6 +494,74 @@ mod tests {
     fn test_terminal_args() {
         assert_eq!(terminal_args(r"D:\a"), "/k cd /d \"D:\\a\"");
         assert_eq!(terminal_args(r"D:\a b\c"), "/k cd /d \"D:\\a b\\c\"");
+    }
+
+    #[test]
+    fn test_resolve_dst_policies() {
+        let tmp = std::env::temp_dir().join(format!("wfm_conflict_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("a.txt");
+        std::fs::write(&src, "new").unwrap();
+        // 无冲突：三种策略都落到原名
+        for p in [
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::Skip,
+            ConflictPolicy::Rename,
+        ] {
+            let d = resolve_dst(&tmp.join("empty"), "a.txt", p).unwrap();
+            assert_eq!(d.file_name().unwrap(), "a.txt");
+        }
+        std::fs::create_dir_all(tmp.join("empty")).unwrap();
+        // 有冲突
+        let dst_dir = tmp.join("dst");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(dst_dir.join("a.txt"), "old").unwrap();
+        assert_eq!(
+            resolve_dst(&dst_dir, "a.txt", ConflictPolicy::Overwrite)
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "a.txt"
+        );
+        assert!(resolve_dst(&dst_dir, "a.txt", ConflictPolicy::Skip).is_none());
+        assert_eq!(
+            resolve_dst(&dst_dir, "a.txt", ConflictPolicy::Rename)
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "a (1).txt"
+        );
+        // 空名字一律跳过
+        assert!(resolve_dst(&dst_dir, "", ConflictPolicy::Rename).is_none());
+        // clear_target：文件/目录都可清，不存在时幂等
+        clear_target(&dst_dir.join("a.txt")).unwrap();
+        assert!(!dst_dir.join("a.txt").exists());
+        std::fs::create_dir_all(dst_dir.join("d")).unwrap();
+        std::fs::write(dst_dir.join("d").join("x"), "1").unwrap();
+        clear_target(&dst_dir.join("d")).unwrap();
+        assert!(!dst_dir.join("d").exists());
+        clear_target(&dst_dir.join("nope")).unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// 覆盖粘贴：必须先清空目标，再复制，结果应为源内容（非旧内容）
+    #[test]
+    fn test_overwrite_replaces_content() {
+        let tmp = std::env::temp_dir().join(format!("wfm_ow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("src.txt");
+        std::fs::write(&src, "new-content").unwrap();
+        let dst_dir = tmp.join("dst");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(dst_dir.join("src.txt"), "old").unwrap();
+        let dst = resolve_dst(&dst_dir, "src.txt", ConflictPolicy::Overwrite).unwrap();
+        clear_target(&dst).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        copy_recursive(&src, &dst, &cancel).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new-content");
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

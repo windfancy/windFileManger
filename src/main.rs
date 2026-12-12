@@ -59,6 +59,13 @@ impl Tab {
     }
 }
 
+/// 等用户选冲突策略的粘贴任务（dialog-mode = 9）
+struct PendingPaste {
+    cut: bool,
+    sources: Vec<PathBuf>,
+    dst_dir: PathBuf,
+}
+
 struct AppState {
     entries_model: Rc<VecModel<EntryData>>,
     grid_model: Rc<VecModel<GridRow>>,
@@ -72,6 +79,8 @@ struct AppState {
     entries: Vec<EntryData>,
     /// 内部剪贴板：(cut, paths)
     clip: Option<(bool, Vec<PathBuf>)>,
+    /// 等用户选冲突策略的粘贴任务
+    pending_paste: Option<PendingPaste>,
     stats: tasks::StatsHandle,
     search: Option<tasks::SearchHandle>,
     load_gen: u64,
@@ -561,6 +570,7 @@ fn main() {
         active: active_init + 1,
         entries: Vec::new(),
         clip: None,
+        pending_paste: None,
         stats: tasks::StatsHandle::new(),
         search: None,
         load_gen: 0,
@@ -1057,55 +1067,119 @@ fn main() {
         }
     }
 
-    /// 粘贴逻辑（回调与菜单共用）
+    /// 待确认的粘贴（有冲突时暂存，等用户在 mode9 选择策略）
+    fn pending_paste() -> Option<PendingPaste> {
+        st_global().borrow_mut().pending_paste.take()
+    }
+
+    /// 解析剪贴板来源（内部剪贴板优先，回落系统剪贴板）
+    fn paste_sources() -> Option<(bool, Vec<PathBuf>)> {
+        match st_global().borrow().clip.clone() {
+            Some((cut, p)) if !p.is_empty() => Some((cut, p)),
+            _ => match ops::read_file_clipboard() {
+                Some(p) if !p.is_empty() => Some((ops::clipboard_is_cut(), p)),
+                _ => None,
+            },
+        }
+    }
+
+    /// 粘贴入口：先做冲突预检，有冲突则弹对话框（mode 9），否则直接执行
     fn invoke_paste(app: &AppWindow) {
-        let (cut, sources) = {
-            let internal = st_global().borrow().clip.clone();
-            match internal {
-                Some((c, p)) => (c, p),
-                None => match ops::read_file_clipboard() {
-                    Some(p) if !p.is_empty() => (ops::clipboard_is_cut(), p),
-                    _ => {
-                        show_error(app, "剪贴板中没有文件".to_string());
-                        return;
-                    }
-                },
-            }
+        let Some((cut, sources)) = paste_sources() else {
+            show_error(app, "剪贴板中没有文件".to_string());
+            return;
         };
         let dst_dir = st_global().borrow().active_tab().current().clone();
+        let conflicts: Vec<String> = sources
+            .iter()
+            .filter_map(|s| s.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .filter(|n| dst_dir.join(n).exists())
+            .collect();
+        if conflicts.is_empty() {
+            run_paste(app, cut, sources, dst_dir, ops::ConflictPolicy::Rename);
+            return;
+        }
+        let l = app.global::<Logic>();
+        l.set_conflict_count(conflicts.len() as i32);
+        l.set_dialog_mode(9);
+        st_global().borrow_mut().pending_paste = Some(PendingPaste {
+            cut,
+            sources,
+            dst_dir,
+        });
+    }
+
+    /// 按选定策略执行粘贴：单条失败不再中断整批，结束汇报成功/跳过/失败
+    fn run_paste(
+        app: &AppWindow,
+        cut: bool,
+        sources: Vec<PathBuf>,
+        dst_dir: PathBuf,
+        policy: ops::ConflictPolicy,
+    ) {
         app.global::<Logic>().set_busy(true);
         let weak = app.as_weak();
         std::thread::spawn(move || {
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            let mut first_err: Option<String> = None;
+            let (mut ok, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+            let mut errs: Vec<String> = Vec::new();
             for src in &sources {
                 let name = src
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if name.is_empty() {
-                    continue;
-                }
                 // 自嵌套防护：目录粘贴到自身内部会无限递归（实测栈溢出崩溃）
                 if src.is_dir() && dst_dir.starts_with(src) {
-                    first_err = Some("不能将文件夹粘贴到其自身内部".to_string());
-                    break;
+                    failed += 1;
+                    errs.push("不能将文件夹粘贴到其自身内部".to_string());
+                    continue;
                 }
-                let dst = ops::unique_dst(&dst_dir, &name);
+                let Some(dst) = ops::resolve_dst(&dst_dir, &name, policy) else {
+                    skipped += 1;
+                    continue;
+                };
+                if policy == ops::ConflictPolicy::Overwrite
+                    && let Err(e) = ops::clear_target(&dst)
+                {
+                    failed += 1;
+                    errs.push(format!("{name}：{e}"));
+                    continue;
+                }
                 let r = if cut {
                     ops::move_one(src, &dst, &cancel)
                 } else {
                     ops::copy_recursive(src, &dst, &cancel)
                 };
-                if let Err(e) = r {
-                    first_err = Some(format!("粘贴「{name}」失败：{e}"));
-                    break;
+                match r {
+                    Ok(_) => ok += 1,
+                    Err(e) => {
+                        failed += 1;
+                        errs.push(format!("{name}：{e}"));
+                    }
                 }
             }
             let _ = weak.upgrade_in_event_loop(move |w| {
                 w.global::<Logic>().set_busy(false);
-                if let Some(msg) = first_err {
-                    show_error(&w, msg);
+                if !errs.is_empty() {
+                    // 明细取前 5 条，避免错误弹窗被大列表撑爆
+                    let detail = errs.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
+                    let more = if errs.len() > 5 {
+                        format!("\n… 其余 {} 条已省略", errs.len() - 5)
+                    } else {
+                        String::new()
+                    };
+                    show_error(
+                        &w,
+                        format!("粘贴：成功 {ok} / 跳过 {skipped} / 失败 {failed}\n{detail}{more}"),
+                    );
+                } else if ok > 0 {
+                    let mut msg = format!("已粘贴 {ok} 项");
+                    if skipped > 0 {
+                        msg.push_str(&format!("，跳过 {skipped} 项"));
+                    }
+                    show_toast(&w, msg);
+                } else if skipped > 0 {
+                    show_toast(&w, format!("已跳过 {skipped} 项（目标已存在）"));
                 }
                 list_current(&w, true);
             });
@@ -1928,6 +2002,29 @@ fn main() {
                 }
                 _ => {}
             }
+        });
+    }
+    {
+        let app2 = app.as_weak();
+        logic.on_conflict_choice(move |choice| {
+            let app = app2.unwrap();
+            let l = app.global::<Logic>();
+            l.set_dialog_mode(0);
+            app.invoke_refocus();
+            let policy = match choice {
+                0 => ops::ConflictPolicy::Overwrite,
+                1 => ops::ConflictPolicy::Skip,
+                2 => ops::ConflictPolicy::Rename,
+                _ => {
+                    // 取消：清掉待处理项，不动文件
+                    st_global().borrow_mut().pending_paste = None;
+                    return;
+                }
+            };
+            let Some(p) = pending_paste() else {
+                return;
+            };
+            run_paste(&app, p.cut, p.sources, p.dst_dir, policy);
         });
     }
     {

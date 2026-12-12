@@ -233,6 +233,9 @@ export global Logic {
     // 对话框
     callback dialog-ok(string);
     callback dialog-cancel();
+    // 粘贴冲突处理：0=全部替换 / 1=全部跳过 / 2=自动改名 / 3=取消
+    callback conflict-choice(int);
+    in-out property <int> conflict-count;   // 冲突项数（用于提示文案）
 
     // 搜索
     callback search-commit(string);
@@ -1407,6 +1410,75 @@ export component AppWindow inherits Window {
                         background: okt.has-hover ? Theme.accent-hover : Theme.accent;
                         okt := TouchArea { clicked => { Logic.dialog-ok(Logic.dialog-input); } mouse-cursor: pointer; }
                         Text { text: "确定"; font-size: 13px; color: #FFF; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 粘贴冲突对话框（mode 9）----
+    if (Logic.dialog-mode == 9) : Rectangle {
+        width: root.width;
+        height: root.height;
+        background: Theme.overlay;
+        TouchArea { clicked => { Logic.conflict-choice(3); } }
+        Rectangle {
+            width: 420px;
+            height: 150px;
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: Theme.card-bg;
+            border-radius: 8px;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 90);
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text {
+                    text: "目标位置已有同名项";
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.fg;
+                }
+                Text {
+                    text: "共 \{Logic.conflict-count} 项冲突，请选择处理方式（对本次全部生效）";
+                    font-size: 12px;
+                    color: Theme.fg-secondary;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 84px; height: 28px;
+                        border-radius: 4px;
+                        border-width: 1px; border-color: Theme.border;
+                        background: cc0.has-hover ? Theme.btn-hover : Theme.btn-bg;
+                        cc0 := TouchArea { clicked => { Logic.conflict-choice(3); } mouse-cursor: pointer; }
+                        Text { text: "取消"; font-size: 13px; color: Theme.fg-secondary; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    Rectangle {
+                        width: 84px; height: 28px;
+                        border-radius: 4px;
+                        border-width: 1px; border-color: Theme.border;
+                        background: cc1.has-hover ? Theme.btn-hover : Theme.btn-bg;
+                        cc1 := TouchArea { clicked => { Logic.conflict-choice(2); } mouse-cursor: pointer; }
+                        Text { text: "自动改名"; font-size: 13px; color: Theme.fg; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    Rectangle {
+                        width: 84px; height: 28px;
+                        border-radius: 4px;
+                        border-width: 1px; border-color: Theme.border;
+                        background: cc2.has-hover ? Theme.btn-hover : Theme.btn-bg;
+                        cc2 := TouchArea { clicked => { Logic.conflict-choice(1); } mouse-cursor: pointer; }
+                        Text { text: "全部跳过"; font-size: 13px; color: Theme.fg; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    Rectangle {
+                        width: 84px; height: 28px;
+                        border-radius: 4px;
+                        background: cc3.has-hover ? Theme.accent-hover : Theme.accent;
+                        cc3 := TouchArea { clicked => { Logic.conflict-choice(0); } mouse-cursor: pointer; }
+                        Text { text: "全部替换"; font-size: 13px; color: #FFF; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
             }
