@@ -1953,19 +1953,20 @@ fn main() {
                     let Some(mut row) = sm.row_data(i) else {
                         continue;
                     };
-                    let p = row.path.to_string();
+                    // 直接比 SharedString，不逐行 to_string()（10 万行时省 10 万次分配）
+                    let hit = row.path.as_str() == target;
                     let old = row.selected;
                     if ctrl {
-                        if p == target {
+                        if hit {
                             row.selected = !row.selected;
                         }
                     } else {
-                        row.selected = p == target;
+                        row.selected = hit;
                     }
                     if row.selected != old {
                         sm.set_row_data(i, row.clone());
                     }
-                    if p == target {
+                    if hit {
                         clicked = Some(row);
                     }
                 }
@@ -1983,28 +1984,30 @@ fn main() {
                 let stl = st_global();
                 let mut s = stl.borrow_mut();
                 let mut changed: Vec<usize> = Vec::new();
+                let mut hit_idx: Option<usize> = None;
                 for (i, entry) in s.entries.iter_mut().enumerate() {
-                    let p = entry.path.to_string();
+                    // 直接比 SharedString，不逐行 to_string()（10 万行时省 10 万次分配）
+                    let hit = entry.path.as_str() == target;
                     let old = entry.selected;
                     if ctrl {
-                        if p == target {
+                        if hit {
                             entry.selected = !entry.selected;
                         }
                     } else {
-                        entry.selected = p == target;
+                        entry.selected = hit;
                     }
                     if entry.selected != old {
                         changed.push(i);
+                    }
+                    if hit {
+                        hit_idx = Some(i);
                     }
                 }
                 // 所有选中态变化的行都要同步回模型，否则 UI 与状态不一致
                 for &i in &changed {
                     s.entries_model.set_row_data(i, s.entries[i].clone());
                 }
-                s.entries
-                    .iter()
-                    .position(|x| x.path.as_str() == target)
-                    .map(|idx| s.entries[idx].clone())
+                hit_idx.map(|idx| s.entries[idx].clone())
             };
             {
                 let stl = st_global();
