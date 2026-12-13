@@ -608,6 +608,70 @@ pub fn resolve_dst(dst_dir: &Path, name: &str, policy: ConflictPolicy) -> Option
     }
 }
 
+/// 两个路径是否指向同一对象（覆盖粘贴的「源 == 目标」判定）。
+/// 先 `canonicalize`（消 `..`、短名、大小写差异），失败（目标已被删等）退回
+/// 忽略大小写与尾部反斜杠的字符串比较。
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => {
+            let norm = |p: &Path| -> String {
+                p.to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .to_lowercase()
+            };
+            norm(a) == norm(b)
+        }
+    }
+}
+
+/// 同目录下的唯一名字（`<name>.<tag><n>-<pid>`），用于暂存与旧目标备份
+fn sibling_unique(dst: &Path, tag: &str) -> PathBuf {
+    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let pid = std::process::id();
+    for i in 0..1000u32 {
+        let cand = dir.join(format!("{name}.{tag}{i}-{pid}"));
+        if std::fs::symlink_metadata(&cand).is_err() {
+            return cand;
+        }
+    }
+    dir.join(format!("{name}.{tag}{pid}"))
+}
+
+/// 覆盖写入的暂存路径（与目标同目录 → 收尾是同卷 rename，不跨卷搬数据）
+pub fn staging_path(dst: &Path) -> PathBuf {
+    sibling_unique(dst, "wfm-tmp")
+}
+
+/// 暂存写完 → 替换目标。旧目标先改名让位（同卷瞬时），rename 失败则改回去，
+/// 避免出现「旧文件已删、新文件还没就位」的空窗。
+pub fn commit_staging(staging: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dst).is_err() {
+        return std::fs::rename(staging, dst);
+    }
+    let backup = sibling_unique(dst, "wfm-old");
+    std::fs::rename(dst, &backup)?;
+    match std::fs::rename(staging, dst) {
+        Ok(()) => {
+            let _ = clear_target(&backup);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&backup, dst);
+            Err(e)
+        }
+    }
+}
+
+/// 放弃暂存（幂等：不存在视为成功）
+pub fn discard_staging(staging: &Path) {
+    let _ = clear_target(staging);
+}
+
 /// 覆盖前清空已有目标（文件/目录均适用；不存在视为成功）
 pub fn clear_target(p: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(p) {
@@ -966,6 +1030,63 @@ mod tests {
         assert_eq!(stats.skipped_links, 1, "junction 应被跳过并计数");
         assert_eq!(stats.bytes, 0, "不应复制链接目标内容");
         assert!(!dst.join("link").exists(), "跳过后不应留下空目录");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 回归：源与目标同一项必须能被识别（否则覆盖粘贴会先删掉源）
+    #[test]
+    fn test_same_path() {
+        let tmp = std::env::temp_dir().join(format!("wfm_same_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("a.txt");
+        std::fs::write(&a, "x").unwrap();
+        // 同文件：原样、相对、大小写差异、尾部反斜杠
+        assert!(same_path(&a, &a));
+        assert!(same_path(&a, &tmp.join(".\\a.txt")));
+        assert!(same_path(&a, &tmp.join("A.TXT")));
+        assert!(!same_path(&a, &tmp.join("b.txt")));
+        assert!(!same_path(&tmp, &a));
+        // 目标不存在时退回字符串比较（此时只可能是错误提示路径）
+        assert!(same_path(&tmp.join("nope"), &tmp.join("NOPE")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 回归：覆盖粘贴必须走「暂存 + 替换」，旧文件在新内容就位前不得消失。
+    #[test]
+    fn test_staging_overwrite_keeps_old_until_commit() {
+        let tmp = std::env::temp_dir().join(format!("wfm_stage_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("src.txt");
+        std::fs::write(&src, "new").unwrap();
+        let dst = tmp.join("dst.txt");
+        std::fs::write(&dst, "old").unwrap();
+
+        let staging = staging_path(&dst);
+        assert_ne!(staging, dst, "暂存路径不能等于目标");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        copy_recursive(&src, &staging, &cancel).unwrap();
+        // 暂存写完、尚未提交：旧内容仍在，暂存里是新内容
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&staging).unwrap(), "new");
+        commit_staging(&staging, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
+        assert!(!staging.exists(), "提交后不应残留暂存文件");
+
+        // 目录同样适用（暂存目录整体替换旧目录）
+        let sdir = tmp.join("sdir");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join("n.txt"), "1").unwrap();
+        let ddir = tmp.join("ddir");
+        std::fs::create_dir_all(&ddir).unwrap();
+        std::fs::write(ddir.join("old.txt"), "2").unwrap();
+        let st2 = staging_path(&ddir);
+        copy_recursive(&sdir, &st2, &cancel).unwrap();
+        commit_staging(&st2, &ddir).unwrap();
+        assert!(ddir.join("n.txt").exists());
+        assert!(!ddir.join("old.txt").exists(), "旧目录内容应被整体替换");
+        discard_staging(&tmp.join("not_exists")); // 幂等
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

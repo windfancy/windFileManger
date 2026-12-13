@@ -38,6 +38,8 @@ struct Tab {
     search_ext: i32,
     search_active: bool,
     search_hits: Vec<EntryData>,
+    /// 搜索结果的文件字节数（按 Tab 存，排序用；EntryData 只有展示串）
+    search_bytes: HashMap<String, u64>,
     search_root: String,
 }
 
@@ -51,6 +53,7 @@ impl Tab {
             search_ext: 0,
             search_active: false,
             search_hits: Vec::new(),
+            search_bytes: HashMap::new(),
             search_root: String::new(),
         }
     }
@@ -130,9 +133,17 @@ thread_local! {
     static ST: RefCell<Option<Rc<RefCell<AppState>>>> = const { RefCell::new(None) };
 }
 
-/// UI 线程内取全局状态（upgrade_in_event_loop 闭包在主线程执行，可用）
+/// UI 线程内取全局状态（upgrade_in_event_loop 闭包在主线程执行，可用）。
+/// 注意：后台线程里 `ST` 是 None，调用会 panic（release 是 panic=abort）；
+/// 需要改状态就升级到事件循环里再改，别在线程里直接调。
 fn st_global() -> Rc<RefCell<AppState>> {
-    ST.with(|c| Rc::clone(c.borrow().as_ref().expect("app state initialized")))
+    ST.with(|c| {
+        Rc::clone(
+            c.borrow()
+                .as_ref()
+                .expect("app state initialized（st_global 只能在 UI 线程调用）"),
+        )
+    })
 }
 
 /// 按目标 URL 的身份键（scheme://host:port 或 \\host）匹配配置里的凭证
@@ -252,6 +263,9 @@ fn stash_tab_search(s: &mut AppState, l: &Logic) {
         t.search_ext = ext;
         t.search_active = view_active;
         t.search_hits = if searching { Vec::new() } else { hits };
+        if searching {
+            t.search_bytes.clear();
+        }
         t.search_root = root;
     }
 }
@@ -377,7 +391,12 @@ fn push_hits_to_ui(weak: slint::Weak<AppWindow>, hits: Vec<instant::Hit>, sgen: 
         l.set_status_selected(0);
         {
             let mut s = st.borrow_mut();
-            s.bytes = bytes; // 搜索视图的字节数同样入表，供合计/排序
+            // 搜索字节数按 Tab 存：不能覆盖 s.bytes（那是目录视图的字节表，
+            // 被覆盖后回到目录视图时大小合计/排序会全变 0）。
+            let active = s.active;
+            if let Some(t) = s.tabs.iter_mut().find(|t| t.id == active) {
+                t.search_bytes.extend(bytes);
+            }
             for r in rows {
                 s.search_model.push(r);
             }
@@ -541,6 +560,23 @@ fn apply_theme(app: &AppWindow, theme: i32) {
 }
 
 fn main() {
+    // `panic = "abort"` 下 panic 直接终止进程，界面只表现为“闪退”，事件日志
+    // 也只留一个 0xc0000409 偏移。装一个 hook 把位置与消息落到 wfm_index.log，
+    // 事后能直接定位（hook 在 abort 之前执行，不改变体积取舍）。
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "非字符串 panic".to_string()
+        };
+        crate::flog!("[panic] {loc} {msg}");
+    }));
     let cfg = config::load();
     // 管理员提示（运行前）：MFT 直读需要管理员权限；设置页可关闭提示
     #[cfg(windows)]
@@ -917,6 +953,7 @@ fn main() {
                 let t = s.active_tab_mut();
                 t.search_active = false;
                 t.search_hits.clear();
+                t.search_bytes.clear();
             }
             s.stats.cancel_current();
             let l = app.global::<Logic>();
@@ -933,7 +970,7 @@ fn main() {
             l.set_search_active(false);
             l.set_searching(false);
             l.set_search_input("".into());
-            l.set_search_ext_filter(0);
+            // 后缀筛选保持粘性：导航后仍保留用户选中的类型（旧行为会重置回「全部」）
             st_global().borrow().search_model.set_vec(Vec::new());
         }
         let path_str = path.to_string_lossy().into_owned();
@@ -1365,13 +1402,13 @@ fn main() {
     ) {
         app.global::<Logic>().set_busy(true);
         app.global::<Logic>().set_progress_text(SharedString::new());
+        // 取消标志必须在 **UI 线程**登记：`st_global()` 读的是 thread_local，后台线程里
+        // 它是 None，调用会 panic（release 是 panic="abort" → 进程直接消失）。
+        // 这行曾写在 spawn 里面，导致每次粘贴 / 冲突对话框选完策略都闪退。
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        st_global().borrow_mut().cancel_task = Some(Arc::clone(&cancel));
         let weak = app.as_weak();
         std::thread::spawn(move || {
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            {
-                // 交给 UI 的「取消」按钮置位
-                st_global().borrow_mut().cancel_task = Some(Arc::clone(&cancel));
-            }
             let (mut ok, mut skipped, mut failed) = (0usize, 0usize, 0usize);
             let mut errs: Vec<String> = Vec::new();
             let mut links = 0usize;
@@ -1409,22 +1446,54 @@ fn main() {
                     skipped += 1;
                     continue;
                 };
-                if policy == ops::ConflictPolicy::Overwrite
-                    && let Err(e) = ops::clear_target(&dst)
-                {
-                    failed += 1;
-                    crate::flog!("[ops] 覆盖前清空失败 {}: {e:?}", dst.display());
-                    errs.push(format!("{name}：{}", ops::describe_io(&e)));
+                // 源与目标同一项（在同一目录里粘贴自己）：覆盖会先把源删掉，直接跳过
+                if ops::same_path(src, &dst) {
+                    skipped += 1;
                     continue;
                 }
-                let r = if cut {
-                    ops::move_one(src, &dst, &cancel).map(|_| ())
+                // 覆盖粘贴不再「先删旧再写新」：内容先写到同目录暂存，写完才原子替换，
+                // 复制中途失败时旧文件仍在（旧实现会先删掉目标再报"复制失败"）。
+                // 剪切是 rename 语义且不能丢源，仍按旧方式先腾位。
+                let overwrite = policy == ops::ConflictPolicy::Overwrite && dst.exists();
+                let staging = if !overwrite {
+                    None
+                } else if cut {
+                    match ops::clear_target(&dst) {
+                        Ok(()) => None,
+                        Err(e) => {
+                            failed += 1;
+                            crate::flog!("[ops] 覆盖前清空失败 {}: {e:?}", dst.display());
+                            errs.push(format!("{name}：{}", ops::describe_io(&e)));
+                            continue;
+                        }
+                    }
                 } else {
-                    ops::copy_recursive_with_progress(src, &dst, &cancel, &mut on_progress).map(
+                    Some(ops::staging_path(&dst))
+                };
+                let target = staging.clone().unwrap_or_else(|| dst.clone());
+                let r = if cut {
+                    ops::move_one(src, &target, &cancel).map(|_| ())
+                } else {
+                    ops::copy_recursive_with_progress(src, &target, &cancel, &mut on_progress).map(
                         |s| {
                             links += s.skipped_links;
                         },
                     )
+                };
+                // 暂存写完 → 原子替换旧目标；失败则清掉半成品，旧文件不受影响
+                let r = match (r, staging) {
+                    (Ok(()), Some(st)) => match ops::commit_staging(&st, &dst) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            ops::discard_staging(&st);
+                            Err(e)
+                        }
+                    },
+                    (Err(e), Some(st)) => {
+                        ops::discard_staging(&st);
+                        Err(e)
+                    }
+                    (other, _) => other,
                 };
                 match r {
                     Ok(_) => {
@@ -1863,20 +1932,11 @@ fn main() {
             } else {
                 (col, l.get_sort_asc())
             };
-            s.cfg.sort_by = col;
-            {
-                // 拆分借：entries 需可变，sizes/bytes 只读
-                let AppState {
-                    entries,
-                    sizes,
-                    bytes,
-                    ..
-                } = &mut *s;
-                sort_display(entries, by, asc, sizes, bytes);
-            }
-            s.entries_model.set_vec(s.entries.clone());
+            s.cfg.sort_by = by;
+            s.cfg.sort_asc = asc; // 排序方向也要持久化（旧实现只存了列）
+            sort_active_view(&mut s, by, asc);
             drop(s);
-            l.set_sort_by(col);
+            l.set_sort_by(by);
             l.set_sort_asc(asc);
             rebuild_grid(&st_global());
         });
@@ -1890,16 +1950,7 @@ fn main() {
             let stl = st_global();
             let mut s = stl.borrow_mut();
             s.cfg.sort_asc = asc;
-            {
-                let AppState {
-                    entries,
-                    sizes,
-                    bytes,
-                    ..
-                } = &mut *s;
-                sort_display(entries, by, asc, sizes, bytes);
-            }
-            s.entries_model.set_vec(s.entries.clone());
+            sort_active_view(&mut s, by, asc);
             drop(s);
             app.global::<Logic>().set_sort_asc(asc);
             rebuild_grid(&st_global());
@@ -2355,40 +2406,46 @@ fn main() {
         let app2 = app.as_weak();
         logic.on_search_commit(move |pattern| {
             let app = app2.unwrap();
-            let cur_remote = {
-                let stl = st_global();
-                let s = stl.borrow();
-                let cur = s.active_tab().current().to_string_lossy().into_owned();
-                remote::is_remote(&cur) && !cur.starts_with("\\\\")
-            };
-            if cur_remote {
-                show_error(&app, "远程目录暂不支持搜索（SMB 共享除外）".into());
-                return;
-            }
-            let mut pat = pattern.trim().to_string();
-            let l = app.global::<Logic>();
-            // 后缀筛选（设置页可配置的下拉项）→ ext: 语法；空关键字 + 筛选 = 该类型全部
-            let ext_q = {
-                let stl = st_global();
-                let s = stl.borrow();
-                s.cfg
-                    .ext_filters
-                    .get(l.get_search_ext_filter() as usize)
-                    .and_then(config::ExtFilter::to_query)
-            };
-            if let Some(q) = ext_q {
-                pat = format!("{pat} {q}");
-            }
-            if pat.trim().is_empty() {
-                return;
-            }
-            // Tab 级搜索：根路径 = 当前标签路径（下推进查询，递归搜索以此为根）
-            let root_dir = st_global()
+            let cur_path = st_global()
                 .borrow()
                 .active_tab()
                 .current()
                 .to_string_lossy()
                 .into_owned();
+            // SMB（UNC）虽然 is_remote，但可走系统 FS 递归搜索；FTP/WebDAV/DLNA 不支持
+            let is_unc = cur_path.starts_with("\\\\");
+            if remote::is_remote(&cur_path) && !is_unc {
+                show_error(&app, "远程目录暂不支持搜索（SMB 共享除外）".into());
+                return;
+            }
+            let l = app.global::<Logic>();
+            // 查询一次性解析成结构，后缀筛选作为词追加到每个 OR 分支
+            // （旧实现往串尾拼 ` ext:...`，`a|b` 只会给最后一支加筛选）
+            let mut q = instant::parse_query(pattern.trim());
+            let ext_row = {
+                let stl = st_global();
+                let s = stl.borrow();
+                s.cfg
+                    .ext_filters
+                    .get(l.get_search_ext_filter() as usize)
+                    .map(|f| (f.label.clone(), f.exts.clone()))
+            };
+            if let Some((label, exts)) = &ext_row
+                && !exts.is_empty()
+                && !q.require_ext(exts)
+            {
+                show_error(
+                    &app,
+                    format!("后缀筛选「{label}」里没有有效扩展名，请在设置页修正"),
+                );
+                return;
+            }
+            if q.is_empty() {
+                return;
+            }
+            let pat = pattern.trim().to_string();
+            // Tab 级搜索：根路径 = 当前标签路径（下推进查询，递归搜索以此为根）
+            let root_dir = cur_path;
             if let Some(h) = st_global().borrow_mut().search.take() {
                 h.cancel();
             }
@@ -2404,6 +2461,7 @@ fn main() {
                 let t = st.active_tab_mut();
                 t.search_active = true;
                 t.search_root = root_dir.clone();
+                t.search_bytes.clear(); // 新搜索：旧的字节表作废
             }
             l.set_search_active(true);
             l.set_searching(true);
@@ -2415,7 +2473,12 @@ fn main() {
             l.set_status_count(0);
             l.set_status_selected(0);
 
-            let backend = instant::detect_backend();
+            // SMB 共享不在本地索引里，固定走递归搜索；否则会用索引扫出 0 结果
+            let backend = if is_unc {
+                instant::Backend::Legacy
+            } else {
+                instant::detect_backend()
+            };
             eprintln!("[秒搜] 后端={backend:?} pattern={pat:?} root={root_dir:?}");
             match backend {
                 // 自建全盘索引：内存全表扫描，搜索根下推到扫描循环内
@@ -2425,9 +2488,8 @@ fn main() {
                     let pat2 = pat.clone();
                     std::thread::spawn(move || {
                         let t0 = std::time::Instant::now();
-                        // 搜索根必须在 index_query 内部生效：先截断再过滤会因全局
+                        // 搜索根必须在 index_query 内生效：先截断再过滤会因全局
                         // index 顺序（盘符升序）把子树内命中整批丢掉 → 界面 0 结果
-                        let mut q = instant::parse_query(&pat2);
                         q.set_scope(&root_dir);
                         let hits = instant::index_query(&q, instant::MAX_RESULTS);
                         eprintln!(
@@ -2440,13 +2502,21 @@ fn main() {
                         search_done_ui(wf);
                     });
                 }
-                // 索引未就绪：旧递归搜索（当前目录子树）
+                // 索引未就绪（或 SMB）：递归搜索 + 同一套查询词过滤，
+                // 不再把整串查询丢给 substring 匹配（那让 ext:/AND/通配永不命中）
                 instant::Backend::Legacy => {
                     let weak_batch = app.as_weak();
                     let weak_done = app.as_weak();
-                    let handle = tasks::start_search(
+                    if instant::legacy_ignores(&q) {
+                        show_toast(
+                            &app,
+                            "索引尚未就绪：size:/dm:/path: 条件已忽略，按名称/后缀筛选".into(),
+                        );
+                    }
+                    let q_filter = q.clone();
+                    let handle = tasks::start_search_filter(
                         &root_dir,
-                        pat,
+                        move |name, is_dir| instant::legacy_match(&q_filter, name, is_dir),
                         move |batch| {
                             let weak = weak_batch.clone();
                             weak.upgrade_in_event_loop(move |_w| {
@@ -2537,8 +2607,22 @@ fn main() {
                 let t = s.active_tab_mut();
                 t.search_active = false;
                 t.search_hits.clear();
+                t.search_bytes.clear();
                 t.search_query.clear();
             }
+        });
+    }
+    {
+        // 后缀筛选下拉改变 → 若已有搜索（或输入框有字）立即重搜，不用再按回车
+        let app2 = app.as_weak();
+        logic.on_search_filter_changed(move || {
+            let app = app2.unwrap();
+            let l = app.global::<Logic>();
+            let text = l.get_search_input().to_string();
+            if text.trim().is_empty() && !l.get_search_active() {
+                return; // 没关键字、也不在搜索视图：等用户回车再搜
+            }
+            l.invoke_search_commit(text.into());
         });
     }
 
@@ -3709,6 +3793,34 @@ fn status_size_str(
     }
     let total = selected_size_total(entries, sizes, bytes);
     SharedString::from(format!("· 合计 {}", fs::format_size(total)))
+}
+
+/// 按当前视图排序：搜索视图排 `search_model`，目录视图排 `entries`。
+/// 旧实现只排 `entries`，所以搜索时点表头毫无反应。
+fn sort_active_view(s: &mut AppState, by: i32, asc: bool) {
+    if s.active_tab().search_active {
+        let mut rows: Vec<EntryData> = (0..s.search_model.row_count())
+            .filter_map(|i| s.search_model.row_data(i))
+            .collect();
+        {
+            // 只读借 sizes / 当前 Tab 的搜索字节表（搜索视图里 s.bytes 属于目录）
+            let st: &AppState = &*s;
+            sort_display(&mut rows, by, asc, &st.sizes, &st.active_tab().search_bytes);
+        }
+        s.search_model.set_vec(rows);
+    } else {
+        let rows = {
+            let AppState {
+                entries,
+                sizes,
+                bytes,
+                ..
+            } = &mut *s;
+            sort_display(entries, by, asc, sizes, bytes);
+            entries.clone()
+        };
+        s.entries_model.set_vec(rows);
+    }
 }
 
 /// 排序：大小列用真实字节数（files 取 bytes 表、目录取 sizes 表），不经 f32

@@ -74,6 +74,7 @@ const CMP_GT: u8 = 2;
 const CMP_GE: u8 = 3;
 const CMP_EQ: u8 = 4;
 
+#[derive(Clone)]
 enum SizeSpec {
     /// (op, 字节值)
     Cmp(u8, u64),
@@ -81,11 +82,13 @@ enum SizeSpec {
     Band(u64, u64),
 }
 
+#[derive(Clone)]
 enum DateSpec {
     /// [lo, hi) unix 秒（比较前缀折算为 Band）
     Band(i64, i64),
 }
 
+#[derive(Clone)]
 enum TermKind {
     /// 文件名匹配（已折叠；wild = 含通配符按整名 fnmatch）
     Name {
@@ -105,12 +108,14 @@ enum TermKind {
     Scope(bool),
 }
 
+#[derive(Clone)]
 struct Term {
     neg: bool,
     kind: TermKind,
 }
 
 /// 解析结果：OR 备选组 × AND 词列表（`a|b c` → [[a],[b,c]]）
+#[derive(Clone)]
 pub struct Query {
     alts: Vec<Vec<Term>>,
     /// 是否含 path: 词（扫描时才取父目录路径）
@@ -143,7 +148,12 @@ fn path_in_scope(p: &[char], scope: &[char]) -> bool {
     if p.len() < scope.len() || p[..scope.len()] != *scope {
         return false;
     }
-    // 边界判定：scope 结尾已是分隔符，或下一个字符就是分隔符
+    // 边界判定：scope 结尾已是分隔符，或下一个字符就是分隔符。
+    // 盘根 `d:\` 属于前一种——旧实现只判了后一种，导致以盘根为搜索根时
+    // 盘根下的二级及更深条目全被当“子树外”丢掉（搜盘根永远 0 结果）。
+    if scope.last() == Some(&'\\') {
+        return true;
+    }
     matches!(p.get(scope.len()), None | Some('\\'))
 }
 
@@ -421,6 +431,71 @@ impl Query {
     pub fn scope_str(&self) -> Option<String> {
         self.scope.as_ref().map(|s| s.iter().collect())
     }
+
+    /// 没有任何有效词（空输入 / 只有空白）：调用方据此跳过搜索
+    pub fn is_empty(&self) -> bool {
+        self.alts.is_empty()
+    }
+
+    /// 追加后缀筛选（UI 下拉项）到**每个** OR 分支。
+    /// 旧实现是往查询串尾部拼 ` ext:...`，`a|b` 会变成 `a|b ext:x`，
+    /// 筛选只对最后一个分支生效。返回 false = 没有有效扩展名。
+    pub fn require_ext(&mut self, exts: &str) -> bool {
+        let list: Vec<Vec<char>> = exts
+            .split([';', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(fold_str)
+            .collect();
+        if list.is_empty() {
+            return false;
+        }
+        let term = Term {
+            neg: false,
+            kind: TermKind::Exts(list),
+        };
+        if self.alts.is_empty() {
+            self.alts.push(vec![term]);
+        } else {
+            for alt in &mut self.alts {
+                alt.push(term.clone());
+            }
+        }
+        true
+    }
+}
+
+/// Legacy（无索引）后端可判定的词：名称 / 后缀 / 文件-目录范围。
+/// `size:` `dm:` `path:` 依赖索引数据，这里直接放行，由调用方提示"已忽略"。
+pub fn legacy_match(q: &Query, name: &str, dir: bool) -> bool {
+    let name_f = fold_str(name);
+    'alts: for alt in &q.alts {
+        for t in alt {
+            let m = match &t.kind {
+                TermKind::Name { pat, wild } => match_pat(&name_f, pat, *wild),
+                TermKind::Exts(exts) => exts
+                    .iter()
+                    .any(|e| ext_of_folded(&name_f) == Some(e.as_slice())),
+                TermKind::Scope(file_only) => *file_only != dir,
+                _ => continue,
+            };
+            if t.neg == m {
+                continue 'alts;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// 查询里是否含 Legacy 判定不了的条件（UI 据此提示用户）
+pub fn legacy_ignores(q: &Query) -> bool {
+    q.alts.iter().flatten().any(|t| {
+        matches!(
+            t.kind,
+            TermKind::Size(_) | TermKind::Date(_) | TermKind::Path { .. }
+        )
+    })
 }
 
 // ---------- 匹配原语 ----------
@@ -1276,11 +1351,28 @@ fn load_inner_from(path: &std::path::Path, expected_roots: &[String]) -> Option<
     ))
 }
 
+/// 快照超过这个秒数未更新 → 启动后安排一次后台重扫（不阻搜）。
+/// 背景：快照在退出时落盘，**关闭期间**的增删改名不在里面；而文件夹枚举回退的
+/// 根没有 frn，USN 差量无法回放（usn_state=(0,0)，见 build_and_monitor），于是
+/// 这些变化永远进不了索引 → 「明明有这个文件却搜不到」。非管理员（无 MFT 直读）
+/// 是最常见的情形，日志里 `[MFT] 卷设备打开失败（需管理员）` 就是它。
+const STALE_SNAPSHOT_SECS: u64 = 300;
+
+/// 快照文件多久没更新了（秒）；拿不到时间返回 None
+fn snapshot_age_secs(path: &std::path::Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs())
+}
+
 /// 启动时尝试加载落盘索引；成功后为每根启动监控线程 + USN 差量线程
 fn load_index(roots: &[String]) -> bool {
     let Some(path) = index_file_path() else {
         return false;
     };
+    let age = snapshot_age_secs(&path);
     let (inner, roots_reg, usn_map) = match load_inner_from(path.as_path(), roots) {
         Some(r) => r,
         None => {
@@ -1324,7 +1416,32 @@ fn load_index(roots: &[String]) -> bool {
     }
     INDEX_READY.store(true, Ordering::SeqCst);
     crate::flog!("[秒搜] 索引落盘加载完成：{n} 条目");
+    // 快照是「上次退出那一刻」，关闭期间的增删不在里面；枚举回退根又无 USN 差量
+    // 可回放 → 旧快照会永久漏文件。这里安排一次后台重扫把它拉回最新。
+    schedule_stale_rescan(roots_reg, age);
     true
+}
+
+/// 陈旧快照 → 启动后逐根后台重扫（顺序执行，避免多盘同时枚举抢占磁盘）。
+/// 重扫期间旧快照仍可秒搜，完成后落盘更新。
+fn schedule_stale_rescan(roots: Vec<(u32, String)>, age: Option<u64>) {
+    let Some(age) = age else { return };
+    if roots.is_empty() || diagnostic_env() || age <= STALE_SNAPSHOT_SECS {
+        return;
+    }
+    crate::flog!(
+        "[秒搜] 快照已 {age}s 未更新（>{STALE_SNAPSHOT_SECS}s）→ 后台重扫 {} 根补齐关闭期间的变化",
+        roots.len()
+    );
+    std::thread::spawn(move || {
+        // 先让首屏与监控线程稳定，再吃磁盘
+        std::thread::sleep(Duration::from_secs(3));
+        for (idx, rp) in roots {
+            full_rescan_root(idx, &rp);
+            save_index_rate_limited();
+        }
+        crate::flog!("[秒搜] 陈旧快照后台重扫完成");
+    });
 }
 
 // ---------- 卷发现与启动 ----------
@@ -2297,6 +2414,77 @@ mod tests {
     /// 按 path:<tag> 限定范围（全局索引跨测试共享，用唯一目录名隔离）
     fn scoped(tag: &str, rest: &str) -> Query {
         parse_query(&format!("path:{tag} {rest}"))
+    }
+
+    /// 回归：盘根作搜索根时，子目录条目必须算在作用域内。
+    /// 旧实现只在“下一个字符是分隔符”时放行，盘根作用域（`d:\`）把整棵子树判成域外，
+    /// 界面表现就是“从盘根搜永远 0 结果”。
+    #[test]
+    fn test_scope_drive_root_boundary() {
+        let scope = fold_scope("D:\\").unwrap();
+        assert_eq!(scope, fold_str("d:\\"));
+        // 盘根自身、一级子项、深层子项都在域内
+        for p in ["d:\\", "d:\\work", "d:\\work\\a.txt", "d:\\a b"] {
+            assert!(path_in_scope(&fold_str(p), &scope), "{p} 应属于盘根作用域");
+        }
+        // 不同盘的路径不得混入
+        assert!(!path_in_scope(&fold_str("c:\\work"), &scope));
+        // 普通目录仍按分隔符边界判定（兄弟目录 d:\work2 不得混入 d:\work）
+        let sub = fold_scope("D:\\work").unwrap();
+        assert!(path_in_scope(&fold_str("d:\\work"), &sub));
+        assert!(path_in_scope(&fold_str("d:\\work\\a"), &sub));
+        assert!(!path_in_scope(&fold_str("d:\\work2"), &sub));
+        // 尾部反斜杠形态的普通目录与盘根处理一致
+        assert_eq!(fold_scope("D:\\work\\").unwrap(), sub);
+    }
+
+    /// 回归：后缀筛选必须对每个 OR 分支都生效（旧实现只拼在串尾，`a|b` 只筛最后一支）
+    #[test]
+    fn test_require_ext_every_branch() {
+        let mut q = parse_query("a1|a2");
+        assert!(q.require_ext("txt"));
+        assert_eq!(q.alts.len(), 2);
+        for alt in &q.alts {
+            assert!(
+                matches!(alt.last().map(|t| &t.kind), Some(TermKind::Exts(_))),
+                "每个 OR 分支都必须挂上后缀筛选"
+            );
+        }
+        // 空关键字 + 只选筛选 → 查询不再为空（等于“该类型全部”）
+        let mut q = parse_query("   ");
+        assert!(q.is_empty());
+        assert!(q.require_ext("txt;md"));
+        assert!(!q.is_empty());
+        // 全空的扩展名列表 → 无效
+        let mut q2 = parse_query("x");
+        assert!(!q2.require_ext(";;,"));
+    }
+
+    /// 回归：无索引（Legacy）后端必须支持 ext:/AND/通配，
+    /// 不能把整串查询当字面量做 substring（旧实现让 ext: 永不命中）
+    #[test]
+    fn test_legacy_match_subset() {
+        let q = parse_query("ext:txt;md");
+        assert!(legacy_match(&q, "a.txt", false));
+        assert!(legacy_match(&q, "A.MD", false));
+        assert!(!legacy_match(&q, "a.rs", false));
+        // AND
+        let q = parse_query("a1 ext:txt");
+        assert!(legacy_match(&q, "a1.txt", false));
+        assert!(!legacy_match(&q, "a2.txt", false));
+        // 通配 / NOT / 文件-目录范围
+        assert!(legacy_match(&parse_query("*.log"), "x.log", false));
+        assert!(!legacy_match(&parse_query("*.log"), "x.logs", false));
+        assert!(legacy_match(&parse_query("txt !a1"), "a2.txt", false));
+        assert!(!legacy_match(&parse_query("txt !a1"), "a1.txt", false));
+        assert!(legacy_match(&parse_query("folder:"), "dir", true));
+        assert!(!legacy_match(&parse_query("folder:"), "f", false));
+        assert!(!legacy_match(&parse_query("file:"), "dir", true));
+        // size:/dm:/path: 无索引数据 → 放行，并由 legacy_ignores 提示用户
+        let q = parse_query("size:>1kb");
+        assert!(legacy_match(&q, "anything", false));
+        assert!(legacy_ignores(&q));
+        assert!(!legacy_ignores(&parse_query("ext:txt")));
     }
 
     /// 回归：搜索根下推必须在结果截断之前生效。

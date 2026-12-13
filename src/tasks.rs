@@ -120,10 +120,16 @@ pub struct SearchHandle {
 
 pub const MAX_SEARCH_RESULTS: usize = 5000;
 
-/// 启动递归搜索（当前目录整棵子树，名称包含匹配，大小写不敏感）。
-/// `on_batch(names_with_paths)` 与 `on_done(cancelled)` 在 UI 线程回调。
-pub fn start_search<F, D>(root: &str, pattern: String, on_batch: F, on_done: D) -> SearchHandle
+/// 启动递归搜索，过滤条件由调用方提供（`(名字, 是否目录) -> 命中`）。
+/// 查询语法解析在 `instant`，tasks 只负责遍历——避免两套匹配逻辑。
+pub fn start_search_filter<F, D, P>(
+    root: &str,
+    predicate: P,
+    on_batch: F,
+    on_done: D,
+) -> SearchHandle
 where
+    P: Fn(&str, bool) -> bool + Send + 'static,
     F: Fn(SearchBatch) + Send + 'static,
     D: Fn(bool) + Send + 'static,
 {
@@ -133,10 +139,9 @@ where
     std::thread::spawn(move || {
         let mut found: SearchBatch = Vec::new();
         let mut last_flush = Instant::now();
-        let pat = pattern.to_lowercase();
         walk(
             &root,
-            &pat,
+            &predicate,
             &mut found,
             &mut last_flush,
             &cancel_local,
@@ -163,7 +168,7 @@ impl SearchHandle {
 #[allow(clippy::too_many_arguments)]
 fn walk(
     dir: &str,
-    pat: &str,
+    hit: &dyn Fn(&str, bool) -> bool,
     found: &mut SearchBatch,
     last_flush: &mut Instant,
     cancel: &AtomicBool,
@@ -189,21 +194,16 @@ fn walk(
         let name = e.file_name().to_string_lossy().into_owned();
         let path = e.path();
         let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() {
-            if name.to_lowercase().contains(pat) {
-                found.push((name.clone(), path.to_string_lossy().into_owned(), true));
-                if last_flush.elapsed() >= Duration::from_millis(FLUSH_INTERVAL_MS as u64) {
-                    flush(found);
-                    *last_flush = Instant::now();
-                }
-            }
-            subdirs.push((name, path.to_string_lossy().into_owned()));
-        } else if name.to_lowercase().contains(pat) {
-            found.push((name, path.to_string_lossy().into_owned(), false));
+        let is_dir = ft.is_dir();
+        if hit(&name, is_dir) {
+            found.push((name.clone(), path.to_string_lossy().into_owned(), is_dir));
             if last_flush.elapsed() >= Duration::from_millis(FLUSH_INTERVAL_MS as u64) {
                 flush(found);
                 *last_flush = Instant::now();
             }
+        }
+        if is_dir {
+            subdirs.push((name, path.to_string_lossy().into_owned()));
         }
     }
     // 目录后序（先收集当层文件，再深入子目录，浅层结果优先出现）
@@ -211,7 +211,7 @@ fn walk(
         if cancel.load(Ordering::Relaxed) || found.len() >= MAX_SEARCH_RESULTS {
             return;
         }
-        walk(&p, pat, found, last_flush, cancel, flush, depth + 1);
+        walk(&p, hit, found, last_flush, cancel, flush, depth + 1);
     }
 }
 
@@ -274,9 +274,9 @@ mod tests {
         let f2 = Arc::clone(&found);
         let done = std::sync::Arc::new(std::sync::Mutex::new(false));
         let d2 = Arc::clone(&done);
-        let h = start_search(
+        let h = start_search_filter(
             tmp.to_str().unwrap(),
-            "hello".into(),
+            |name, _dir| name.to_lowercase().contains("hello"),
             move |b| f2.lock().unwrap().extend(b),
             move |_| *d2.lock().unwrap() = true,
         );

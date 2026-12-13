@@ -181,17 +181,6 @@ pub struct ExtFilter {
     pub exts: String,
 }
 
-impl ExtFilter {
-    /// ext: 语法串（Everything 兼容）：空串 → None；否则 "ext:a;b;c"
-    pub fn to_query(&self) -> Option<String> {
-        if self.exts.is_empty() {
-            None
-        } else {
-            Some(format!("ext:{}", self.exts))
-        }
-    }
-}
-
 /// 默认快捷键表（动作名 → 默认键）
 pub fn default_hotkeys() -> HashMap<String, String> {
     [
@@ -512,20 +501,18 @@ mod tests {
         assert_eq!(back.theme, 1);
         assert_eq!(back.hotkeys.get("delete").map(String::as_str), Some("F9"));
         assert_eq!(back.ext_filters.len(), 1);
-        assert_eq!(
-            back.ext_filters[0].to_query().as_deref(),
-            Some("ext:rs;toml")
-        );
+        assert_eq!(back.ext_filters[0].label, "源码");
+        assert_eq!(back.ext_filters[0].exts, "rs;toml");
     }
 
     #[test]
     fn test_ext_filter_all() {
-        // 「全部」项 exts 为空 → to_query 返回 None（不加 ext 子句）
+        // 「全部」项 exts 为空：搜索侧不加 ext 子句（Query::require_ext 不入词）
         let f = ExtFilter {
             label: "全部".into(),
             exts: String::new(),
         };
-        assert!(f.to_query().is_none());
+        assert!(f.exts.is_empty());
     }
 
     #[test]

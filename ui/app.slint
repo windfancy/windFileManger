@@ -216,6 +216,7 @@ export global Logic {
     // 视图 / 排序
     callback sort-changed(int);
     callback sort-dir-toggle();
+    callback search-filter-changed();   // 后缀筛选下拉变化（立即重搜）
     callback view-toggle();
     callback hidden-toggle();
     callback preview-toggle();
@@ -311,6 +312,71 @@ component MenuRow inherits Rectangle {
         color: root.danger ? Theme.danger : Theme.fg;
         vertical-alignment: center;
         overflow: elide;
+    }
+}
+
+// 列表表头（目录视图与搜索视图共用；列宽必须与 EntryRow 对齐）
+// 搜索视图以前根本没有表头，所以结果完全无法排序。
+component SortBar inherits Rectangle {
+    height: 28px;
+    width: 100%;
+    background: Theme.header-bg;
+    border-width: 1px; border-color: Theme.border-light;
+
+    HorizontalLayout {
+        x: 8px;
+        width: parent.width - 16px;
+        // 多选模式：全选框
+        Rectangle {
+            width: Logic.multi-mode ? 26px : 0px;
+            Rectangle {
+                x: 4px;
+                y: 6px;
+                width: 16px;
+                height: 16px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: (Logic.status-selected > 0 && Logic.status-selected >= Logic.status-count) ? Theme.accent : Theme.checkbox-border;
+                background: (Logic.status-selected > 0 && Logic.status-selected >= Logic.status-count) ? Theme.accent : Theme.checkbox-bg;
+                Text {
+                    text: "√";
+                    color: white;
+                    font-size: 12px;
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    clicked => {
+                        Logic.multi-toggle-all(
+                            !(Logic.status-count > 0
+                                && Logic.status-selected >= Logic.status-count));
+                    }
+                    mouse-cursor: pointer;
+                }
+            }
+        }
+        Rectangle {
+            width: parent.width - (Logic.multi-mode ? 370px : 344px);
+            TouchArea { clicked => { Logic.sort-changed(0); } mouse-cursor: pointer; }
+            Text { x: 26px; text: Logic.sort-by == 0 ? (Logic.sort-asc ? "名称 ▲" : "名称 ▼") : "名称"; font-size: 12px; color: Theme.fg-secondary; vertical-alignment: center; }
+        }
+        Rectangle {
+            width: 138px;
+            TouchArea { clicked => { Logic.sort-changed(3); } mouse-cursor: pointer; }
+            Text { text: Logic.sort-by == 3 ? (Logic.sort-asc ? "修改时间 ▲" : "修改时间 ▼") : "修改时间"; font-size: 12px; color: Theme.fg-secondary; vertical-alignment: center; }
+        }
+        Rectangle {
+            width: 100px;
+            TouchArea { clicked => { Logic.sort-changed(2); } mouse-cursor: pointer; }
+            Text { text: Logic.sort-by == 2 ? (Logic.sort-asc ? "类型 ▲" : "类型 ▼") : "类型"; font-size: 12px; color: Theme.fg-secondary; vertical-alignment: center; }
+        }
+        Rectangle {
+            width: 90px;
+            TouchArea { clicked => { Logic.sort-changed(1); } mouse-cursor: pointer; }
+            Text { text: Logic.sort-by == 1 ? (Logic.sort-asc ? "大小 ▲" : "大小 ▼") : "大小"; font-size: 12px; color: Theme.fg-secondary; horizontal-alignment: right; vertical-alignment: center; }
+        }
     }
 }
 
@@ -843,6 +909,8 @@ export component AppWindow inherits Window {
                             height: 24px;
                             model: Logic.ext-filter-model;
                             current-index <=> Logic.search-ext-filter;
+                            // 选完立即生效：不用再按一次回车
+                            selected(v) => { Logic.search-filter-changed(); }
                         }
                     }
                 }
@@ -1019,10 +1087,14 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    ListView {
+                    // 排序表头（搜索视图同样可排序）
+                    SortBar {
                         y: 26px;
+                    }
+                    ListView {
+                        y: 54px;
                         width: parent.width;
-                        height: parent.height - 26px;
+                        height: parent.height - 54px;
                         for e in Logic.search-results: EntryRow {
                             entry: e;
                             multi: Logic.multi-mode;
@@ -1058,67 +1130,8 @@ export component AppWindow inherits Window {
                     }
 
                     // 列表头
-                    if (!Logic.grid-view) : Rectangle {
+                    if (!Logic.grid-view) : SortBar {
                         y: 0px;
-                        width: 100%;
-                        height: 28px;
-                        background: Theme.header-bg;
-                        border-width: 1px; border-color: Theme.border-light;
-                        HorizontalLayout {
-                            x: 8px;
-                            width: parent.width - 16px;
-                            // 多选模式：全选框
-                            Rectangle {
-                                width: Logic.multi-mode ? 26px : 0px;
-                                Rectangle {
-                                    x: 4px;
-                                    y: 6px;
-                                    width: 16px;
-                                    height: 16px;
-                                    border-radius: 3px;
-                                    border-width: 1px;
-                                    border-color: (Logic.status-selected > 0 && Logic.status-selected >= Logic.status-count) ? Theme.accent : Theme.checkbox-border;
-                                    background: (Logic.status-selected > 0 && Logic.status-selected >= Logic.status-count) ? Theme.accent : Theme.checkbox-bg;
-                                    Text {
-                                        text: "√";
-                                        color: white;
-                                        font-size: 12px;
-                                        width: parent.width;
-                                        height: parent.height;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                    TouchArea {
-                                        clicked => {
-                                            Logic.multi-toggle-all(
-                                                !(Logic.status-count > 0
-                                                    && Logic.status-selected >= Logic.status-count));
-                                        }
-                                        mouse-cursor: pointer;
-                                    }
-                                }
-                            }
-                            Rectangle {
-                                width: parent.width - (Logic.multi-mode ? 370px : 344px);
-                                ht := TouchArea { clicked => { Logic.sort-changed(0); } mouse-cursor: pointer; }
-                                Text { x: 26px; text: Logic.sort-by == 0 ? (Logic.sort-asc ? "名称 ▲" : "名称 ▼") : "名称"; font-size: 12px; color: Theme.fg-secondary; vertical-alignment: center; }
-                            }
-                            Rectangle {
-                                width: 138px;
-                                ht2 := TouchArea { clicked => { Logic.sort-changed(3); } mouse-cursor: pointer; }
-                                Text { text: Logic.sort-by == 3 ? (Logic.sort-asc ? "修改时间 ▲" : "修改时间 ▼") : "修改时间"; font-size: 12px; color: Theme.fg-secondary; vertical-alignment: center; }
-                            }
-                            Rectangle {
-                                width: 100px;
-                                ht3 := TouchArea { clicked => { Logic.sort-changed(2); } mouse-cursor: pointer; }
-                                Text { text: Logic.sort-by == 2 ? (Logic.sort-asc ? "类型 ▲" : "类型 ▼") : "类型"; font-size: 12px; color: Theme.fg-secondary; vertical-alignment: center; }
-                            }
-                            Rectangle {
-                                width: 90px;
-                                ht4 := TouchArea { clicked => { Logic.sort-changed(1); } mouse-cursor: pointer; }
-                                Text { text: Logic.sort-by == 1 ? (Logic.sort-asc ? "大小 ▲" : "大小 ▼") : "大小"; font-size: 12px; color: Theme.fg-secondary; horizontal-alignment: right; vertical-alignment: center; }
-                            }
-                        }
                     }
 
                     // 背景右键（条目下方空白处）
