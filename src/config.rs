@@ -347,6 +347,27 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from(base).join("windFileManger")
 }
 
+/// 快捷键表修补（加载时执行）：
+/// ① 去掉历史版本误写进配置的捕获前缀 `__cap:`（它让新键位永远匹配不上）；
+/// ② 空白值视为未绑定，从表里摘掉；
+/// ③ 缺失的动作补回默认键位——旧配置里没有新增动作（如 `undo`/`edit-path`）时，
+///    这些动作会永远没有键可用（Ctrl+Z / Ctrl+L 完全失灵）。
+pub fn normalize_hotkeys(map: &mut HashMap<String, String>) {
+    for v in map.values_mut() {
+        if let Some(rest) = v.strip_prefix("__cap:") {
+            *v = rest.to_string();
+        }
+        let trimmed = v.trim();
+        if trimmed.len() != v.len() {
+            *v = trimmed.to_string();
+        }
+    }
+    map.retain(|_, v| !v.is_empty());
+    for (action, key) in default_hotkeys() {
+        map.entry(action).or_insert(key);
+    }
+}
+
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
@@ -369,6 +390,7 @@ pub fn load_from(path: &Path) -> Config {
             for r in c.remotes.iter_mut() {
                 r.pass = decode_pass(&r.pass);
             }
+            normalize_hotkeys(&mut c.hotkeys);
             c
         }
         Err(e) => {

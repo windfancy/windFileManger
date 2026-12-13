@@ -231,6 +231,16 @@ fn normalize_key(key: &str) -> String {
     out
 }
 
+/// 物理键名 → 动作名（配置表反查）。抽成纯函数便于单测：
+/// 改键位后要的是“替换”而不是“叠加”，前提就是这里只认规范化后的**精确**匹配，
+/// 且配置里存的必须是干净键名（不能带 `__cap:` 捕获前缀）。
+fn action_for_key(cfg: &config::Config, key: &str) -> Option<String> {
+    cfg.hotkeys
+        .iter()
+        .find(|(_, k)| normalize_key(k.as_str()) == key)
+        .map(|(a, _)| a.clone())
+}
+
 /// 错误提示（红色 toast，3 秒消失）
 fn show_error(app: &AppWindow, msg: String) {
     let l = app.global::<Logic>();
@@ -2067,6 +2077,11 @@ fn main() {
                 l.set_status_selected(sel as i32);
                 l.set_status_size(status_size_str(&s.entries, &s.sizes, &s.bytes));
             }
+            // 宫格视图的选中态存在 grid_model 里，不同步刷就看不到高亮，
+            // 用户会以为“点不上 → 删除没反应”（状态本身是对的，只是没画出来）
+            if l.get_grid_view() {
+                rebuild_grid(&st_global());
+            }
             if let Some(e2) = clicked_entry {
                 update_preview(&app, &e2);
             }
@@ -2398,6 +2413,9 @@ fn main() {
             let app = app2.unwrap();
             app.invoke_refocus();
             app.global::<Logic>().set_dialog_mode(0);
+            // 关闭设置页必须解除键位捕获态：否则之后每一次按键都被当成“新键位”
+            // 写给当前选中的动作，表现为快捷键越用越乱、删除等动作直接失灵。
+            app.global::<Logic>().set_capture_action("".into());
         });
     }
 
@@ -2641,6 +2659,17 @@ fn main() {
             .collect();
         app.global::<Logic>()
             .set_hotkey_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+        // 「聚焦搜索框」在前端是特判（直接在 Slint 里 focus 搜索框），它的键位
+        // 必须跟着改键刷新；旧行为只在启动时设一次，改完后仍是旧键生效、新键
+        // 落到 Rust 分派里被忽略——这就是“叠加而不是替换”的另一个来源。
+        app.global::<Logic>().set_hk_focus_search(
+            s.cfg
+                .hotkeys
+                .get("focus-search")
+                .cloned()
+                .unwrap_or_default()
+                .into(),
+        );
     }
 
     fn rebuild_ext_rows(app: &AppWindow) {
@@ -2689,21 +2718,25 @@ fn main() {
                     return;
                 }
                 let action = l.get_capture_action().to_string();
+                // 落盘必须去掉捕获前缀：`__cap:` 只是前端→后端的信令，
+                // 写进配置后 normalize_key 会把它当键名一部分，新键位永远匹配不上
+                // （旧行为：改完键位新键无效、旧键已被覆盖也没了，看着像“叠加”）。
+                let pressed = key.strip_prefix("__cap:").unwrap_or(&key).to_string();
                 let conflict = {
                     let stl = st_global();
                     let s = stl.borrow();
                     s.cfg
                         .hotkeys
                         .iter()
-                        .any(|(a, k)| a != &action && normalize_key(k) == key)
+                        .any(|(a, k)| a != &action && normalize_key(k) == pressed)
                 };
                 if conflict {
-                    l.set_settings_error(format!("键位 {key} 已被其他动作使用").into());
+                    l.set_settings_error(format!("键位 {pressed} 已被其他动作使用").into());
                 } else {
                     {
                         let stl = st_global();
                         let mut s = stl.borrow_mut();
-                        s.cfg.hotkeys.insert(action.clone(), key.clone());
+                        s.cfg.hotkeys.insert(action.clone(), pressed);
                         config::save(&s.cfg);
                     }
                     l.set_capture_action("".into());
@@ -2767,19 +2800,17 @@ fn main() {
                 }
                 _ => {}
             }
-            let action = {
-                let stl = st_global();
-                let s = stl.borrow();
-                s.cfg
-                    .hotkeys
-                    .iter()
-                    .find(|(_, k)| normalize_key(k.as_str()) == key)
-                    .map(|(a, _)| a.clone())
-            };
+            let action = action_for_key(&st_global().borrow().cfg, &key);
             match action.as_deref() {
                 Some("delete") => {
                     if guard_local(&app) {
-                        delete_paths(&app, selected_paths());
+                        let paths = selected_paths();
+                        if paths.is_empty() {
+                            // 旧行为是静默 return，用户只看到“Delete 没反应”
+                            show_error(&app, "请先选中要删除的条目".into());
+                        } else {
+                            delete_paths(&app, paths);
+                        }
                     }
                 }
                 Some("delete-permanent") => {
@@ -3921,6 +3952,95 @@ mod image_decode_tests {
         );
         let img = img.unwrap();
         assert!(img.size().width > 0 && img.size().height > 0);
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    /// 回归：默认配置下各动作能被物理键名反查到（Delete 必须真能派到 delete）
+    #[test]
+    fn test_action_for_key_defaults() {
+        let cfg = config::Config::default();
+        for (key, action) in [
+            ("Delete", "delete"),
+            ("Shift+Delete", "delete-permanent"),
+            ("Ctrl+z", "undo"),
+            ("Ctrl+l", "edit-path"),
+            ("F2", "rename"),
+            ("F5", "refresh"),
+            ("Backspace", "parent"),
+        ] {
+            assert_eq!(
+                action_for_key(&cfg, key).as_deref(),
+                Some(action),
+                "{key} 应派发到 {action}"
+            );
+        }
+        // 未绑定的键不命中任何动作
+        assert_eq!(action_for_key(&cfg, "F12"), None);
+    }
+
+    /// 回归：改键位是“替换”而不是“叠加”——旧键必须失效，新键必须生效。
+    #[test]
+    fn test_rebind_replaces_not_accumulates() {
+        let mut cfg = config::Config::default();
+        cfg.hotkeys.insert("delete".into(), "F8".into());
+        assert_eq!(action_for_key(&cfg, "F8").as_deref(), Some("delete"));
+        assert_eq!(action_for_key(&cfg, "Delete"), None, "旧键必须失效");
+        // 也不能让两个动作共用一个键
+        cfg.hotkeys.insert("rename".into(), "F8".into());
+        let hits = cfg
+            .hotkeys
+            .iter()
+            .filter(|(_, k)| normalize_key(k) == "F8")
+            .count();
+        assert_eq!(hits, 2, "用例前提：表里允许重复（写入侧靠冲突检查拦截）");
+    }
+
+    /// 回归：历史版本把 `__cap:` 捕获前缀写进了配置，导致新键位永远匹配不上。
+    /// 加载时修补后必须能用；未修补时应能复现“没反应”。
+    #[test]
+    fn test_capture_prefix_stripped() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("delete-permanent".to_string(), "__cap:Ctrl+q".to_string());
+        map.insert("delete".to_string(), "".to_string()); // 空值 = 未绑定
+        // 修补前：带前缀的键位反查不到
+        let raw = config::Config {
+            hotkeys: map.clone(),
+            ..Default::default()
+        };
+        assert_eq!(action_for_key(&raw, "Ctrl+q"), None);
+
+        config::normalize_hotkeys(&mut map);
+        let fixed = config::Config {
+            hotkeys: map.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            action_for_key(&fixed, "Ctrl+q").as_deref(),
+            Some("delete-permanent"),
+            "去掉 __cap: 后新键位必须生效"
+        );
+        // 空值被摘掉 → 回填默认 Delete
+        assert_eq!(action_for_key(&fixed, "Delete").as_deref(), Some("delete"));
+        // 缺失的动作（undo/edit-path）也在修补时补回默认
+        assert_eq!(action_for_key(&fixed, "Ctrl+z").as_deref(), Some("undo"));
+        assert_eq!(
+            action_for_key(&fixed, "Ctrl+l").as_deref(),
+            Some("edit-path")
+        );
+    }
+
+    /// normalize_key 自身仍保留捕获前缀（它是前后端信令），所以写入配置前必须剥掉
+    #[test]
+    fn test_normalize_key_keeps_capture_prefix() {
+        assert_eq!(normalize_key("__cap:F9"), "__cap:F9");
+        // 真实 Windows 下 Ctrl+字母的 text 是控制字符，配置里存的是换算后的 "Ctrl+c"
+        assert_eq!(normalize_key("__cap:Ctrl+\u{3}"), "__cap:Ctrl+c");
+        assert_eq!(normalize_key("delete"), "delete");
+        assert_eq!(normalize_key("Delete"), "Delete");
     }
 }
 
